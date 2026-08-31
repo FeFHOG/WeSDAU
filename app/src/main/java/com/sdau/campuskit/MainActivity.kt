@@ -7,6 +7,7 @@ import android.content.ContentValues
 import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
@@ -3889,12 +3890,13 @@ class MainActivity : ComponentActivity() {
         val dayColumnWidth = (gridWidth - timeColumnWidth) / 7f
         val headerHeight = 166f
         val rowHeight = (gridHeight - headerHeight) / 5f
-        val background = Color.rgb(243, 249, 252)
-        val gridFill = Color.rgb(250, 253, 255)
-        val headerFill = Color.rgb(239, 248, 252)
-        val gridLine = Color.rgb(211, 229, 238)
-        val primary = Color.rgb(23, 51, 63)
-        val secondary = Color.rgb(87, 115, 130)
+        val dark = isDarkCourseContext()
+        val background = if (dark) Color.rgb(18, 18, 22) else Color.rgb(243, 249, 252)
+        val gridFill = if (dark) Color.rgb(28, 28, 34) else Color.rgb(250, 253, 255)
+        val headerFill = if (dark) Color.rgb(36, 36, 44) else Color.rgb(239, 248, 252)
+        val gridLine = if (dark) Color.rgb(55, 55, 65) else Color.rgb(211, 229, 238)
+        val primary = if (dark) Color.rgb(240, 240, 245) else Color.rgb(23, 51, 63)
+        val secondary = if (dark) Color.rgb(170, 170, 180) else Color.rgb(87, 115, 130)
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG)
@@ -3956,6 +3958,28 @@ class MainActivity : ComponentActivity() {
             (Color.green(color) * .42f).toInt().coerceIn(30, 110),
             (Color.blue(color) * .42f).toInt().coerceIn(30, 110)
         )
+
+        fun darkCourseColor(color: Int): Int {
+            val r = Color.red(color) * 0.50f
+            val g = Color.green(color) * 0.50f
+            val b = Color.blue(color) * 0.50f
+            val hsv = FloatArray(3)
+            Color.RGBToHSV(r.toInt().coerceIn(0, 255), g.toInt().coerceIn(0, 255), b.toInt().coerceIn(0, 255), hsv)
+            hsv[1] = (hsv[1] * 1.10f).coerceAtMost(1f)
+            hsv[2] = (hsv[2] * 1.20f + 0.10f).coerceAtMost(1f)
+            return Color.HSVToColor(hsv)
+        }
+
+        fun courseFillColor(color: Int): Int = if (dark) darkCourseColor(color) else lightCourseColor(color)
+        fun courseStrokeColor(color: Int): Int {
+            val base = courseFillColor(color)
+            return if (dark) base else Color.rgb(
+                (Color.red(base) * .92f).toInt(),
+                (Color.green(base) * .92f).toInt(),
+                (Color.blue(base) * .92f).toInt()
+            )
+        }
+        fun courseTextColorAdapted(color: Int): Int = if (dark) Color.WHITE else courseTextColor(color)
 
         val gridLeft = padding
         val gridRight = padding + gridWidth
@@ -4040,18 +4064,12 @@ class MainActivity : ComponentActivity() {
             val bottom = gridTop + headerHeight + end * rowHeight - 9f
             if (bottom <= top) return@forEach
 
-            val fillColor = lightCourseColor(course.background)
-            val textColor = courseTextColor(course.background)
+            val fillColor = courseFillColor(course.background)
+            val textColor = courseTextColorAdapted(course.background)
             roundedRect(left, top, right, bottom, 14f, fillColor)
             paint.style = Paint.Style.STROKE
             paint.strokeWidth = 2f
-            paint.color = lightCourseColor(course.background).let {
-                Color.rgb(
-                    (Color.red(it) * .92f).toInt(),
-                    (Color.green(it) * .92f).toInt(),
-                    (Color.blue(it) * .92f).toInt()
-                )
-            }
+            paint.color = courseStrokeColor(course.background)
             canvas.drawRoundRect(RectF(left, top, right, bottom), 14f, 14f, paint)
 
             val textLeft = left + 11f
@@ -4461,6 +4479,25 @@ class MainActivity : ComponentActivity() {
             1.9779984951 * lRoot - 2.4285922050 * mRoot + 0.4505937099 * sRoot,
             0.0259040371 * lRoot + 0.7827717662 * mRoot - 0.8086757660 * sRoot
         )
+    }
+
+    private fun isSystemDarkMode(): Boolean {
+        val uiMode = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        return uiMode == Configuration.UI_MODE_NIGHT_YES
+    }
+
+    private fun isDarkCourseContext(): Boolean =
+        isSystemDarkMode() || scheduleTextPalette.usesDarkForeground
+
+    private fun darkCourseColor(color: Int): Int {
+        val r = Color.red(color) * 0.50f
+        val g = Color.green(color) * 0.50f
+        val b = Color.blue(color) * 0.50f
+        val hsv = FloatArray(3)
+        Color.RGBToHSV(r.toInt().coerceIn(0, 255), g.toInt().coerceIn(0, 255), b.toInt().coerceIn(0, 255), hsv)
+        hsv[1] = (hsv[1] * 1.10f).coerceAtMost(1f)
+        hsv[2] = (hsv[2] * 1.20f + 0.10f).coerceAtMost(1f)
+        return Color.HSVToColor(hsv)
     }
 
     private fun courseColorAt(index: Int): Int {
@@ -7173,9 +7210,13 @@ class MainActivity : ComponentActivity() {
             val right = left + courseWidth
             val bottom = headerHeight + (course.startSlot + course.slotCount) * slotHeight - dp(2f)
             rect.set(left.toFloat(), top.toFloat(), right.toFloat(), bottom.toFloat())
-            paint.style = Paint.Style.FILL; paint.color = course.background
+            val dark = isDarkCourseContext()
+            val fillColor = if (dark) darkCourseColor(course.background) else course.background
+            paint.style = Paint.Style.FILL; paint.color = fillColor
             val corner = minOf(dp(9f).toFloat(), dayColumnWidth * .12f); canvas.drawRoundRect(rect, corner, corner, paint)
-            paint.style = Paint.Style.STROKE; paint.strokeWidth = dp(2f).toFloat(); paint.color = Color.argb(175, 255, 255, 255); canvas.drawRoundRect(rect, corner, corner, paint)
+            paint.style = Paint.Style.STROKE; paint.strokeWidth = dp(2f).toFloat()
+            paint.color = if (dark) Color.argb(60, 255, 255, 255) else Color.argb(175, 255, 255, 255)
+            canvas.drawRoundRect(rect, corner, corner, paint)
             val padding = maxOf(dp(3f).toFloat(), minOf(dp(7f).toFloat(), dayColumnWidth * .075f))
             // 使用卡片的真实内部宽度。列宽还包含左右各 3dp 的卡片外边距，
             // 若直接使用 dayColumnWidth，W/M 等宽字形会被误判为能够放下并越界。
@@ -7189,7 +7230,7 @@ class MainActivity : ComponentActivity() {
             }
             paint.style = Paint.Style.FILL
             paint.textSize = size
-            paint.color = course.foreground
+            paint.color = if (dark) Color.WHITE else course.foreground
             paint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             var baseline = top + padding - paint.ascent()
             val lineHeight = size * 1.16f
