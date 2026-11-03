@@ -15,4 +15,5 @@ class CampusKitApp : Application() {
         // Best effort and off the main thread: a cold start with no network keeps
         // the cached (or heuristic) dates instead of waiting for the server.
         SchoolCalendarConfig.refreshAsync(this)
+    }
 }
