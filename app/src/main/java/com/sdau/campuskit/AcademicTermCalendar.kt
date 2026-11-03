@@ -6,23 +6,13 @@ import java.time.LocalDate
 internal object AcademicTermCalendar {
     const val OFFICIAL_TERM = "2026-2027-1"
 
-    private data class StartDate(val year: Int, val month: Int, val day: Int)
-
-    private val knownStartDates = mapOf(
-        "2023-2024-1" to StartDate(2023, Calendar.SEPTEMBER, 4),
-        "2023-2024-2" to StartDate(2024, Calendar.FEBRUARY, 26),
-        "2024-2025-1" to StartDate(2024, Calendar.SEPTEMBER, 2),
-        "2024-2025-2" to StartDate(2025, Calendar.FEBRUARY, 24),
-        "2025-2026-1" to StartDate(2025, Calendar.SEPTEMBER, 1),
-        "2025-2026-2" to StartDate(2026, Calendar.MARCH, 2),
-        "2026-2027-1" to StartDate(2026, Calendar.SEPTEMBER, 7),
-        "2026-2027-2" to StartDate(2027, Calendar.FEBRUARY, 22)
-    )
-
     fun startDate(term: String): Calendar = Calendar.getInstance().apply {
-        val known = knownStartDates[term]
-        if (known != null) {
-            set(known.year, known.month, known.day, 0, 0, 0)
+        // Start dates belong to the server ([SchoolCalendarConfig]). The branch
+        // below only runs before the first successful sync, or for a term the
+        // server has not announced yet.
+        val remote = SchoolCalendarConfig.termStart(term)
+        if (remote != null) {
+            set(remote.year, remote.monthValue - 1, remote.dayOfMonth, 0, 0, 0)
         } else {
             val parts = term.split("-")
             val startYear = parts.firstOrNull()?.toIntOrNull() ?: get(Calendar.YEAR)
@@ -105,6 +95,29 @@ internal object AcademicTermCalendar {
             term = next
         }
         return result.takeIf { it.isNotEmpty() }
+    }
+
+    /**
+     * Terms from the enrolment year through the current academic year, both semesters of each
+     * year. Later years have no start date yet, so they are deliberately omitted. A very old
+     * stored id is clamped to four academic years, the undergraduate span.
+     */
+    fun termsUpToCurrentYear(
+        account: String,
+        now: Calendar = Calendar.getInstance()
+    ): List<String>? {
+        val currentStartYear = currentTerm(now).substringBefore('-').toIntOrNull()
+            ?: now.get(Calendar.YEAR)
+        val enrollmentYear = account.trim().take(4).toIntOrNull()
+            ?.takeIf { it in 2000..currentStartYear }
+            ?: return null
+        val firstYear = maxOf(enrollmentYear, currentStartYear - 3)
+        val result = mutableListOf<String>()
+        for (year in firstYear..currentStartYear) {
+            result += "$year-${year + 1}-1"
+            result += "$year-${year + 1}-2"
+        }
+        return result
     }
 
     fun availableTerms(

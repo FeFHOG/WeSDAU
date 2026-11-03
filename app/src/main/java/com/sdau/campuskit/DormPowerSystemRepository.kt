@@ -207,10 +207,12 @@ internal class DormElectricityRepository(
 
     private fun requireDirectory() = checkNotNull(directory) { "请先加载宿舍信息" }
     private fun call(path: String, body: JSONObject): JSONObject = transport.request(path, body).also {
+        if (isDormAuthFailure(it)) {
+            DormPowerAuth.clear()
+            throw DormPowerAuthRequiredException()
+        }
         check(it.optString("returncode") == "0") {
-            if (it.optString("returncode") in setOf("401", "403") || it.optInt("code") in setOf(401, 403))
-                "供电系统要求重新认证，请从学校供电页面进入"
-            else it.optString("message").ifBlank { it.optString("msg").ifBlank { "供电系统请求失败，请稍后重试" } }
+            it.optString("message").ifBlank { it.optString("msg").ifBlank { "供电系统请求失败，请稍后重试" } }
         }
     }
 
@@ -323,6 +325,8 @@ private class DormHttpTransport : DormApiTransport {
             setRequestProperty("Accept", "application/json")
             setRequestProperty("clientid", "428a8310cd442757ae699df5d894f051")
             setRequestProperty("User-Agent", "WeSDAU-Android")
+            // The token minted from the pasted page link; it stays valid until the server rejects it.
+            DormPowerAuth.token()?.let { setRequestProperty("Authorization", "Bearer $it") }
         }
         return try {
             if (body != null) {
@@ -330,11 +334,24 @@ private class DormHttpTransport : DormApiTransport {
                 connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
             }
             val code = connection.responseCode
+            if (code == 401 || code == 403) {
+                DormPowerAuth.clear()
+                throw DormPowerAuthRequiredException()
+            }
             check(code in 200..299) { "供电系统请求失败（$code）" }
             val text = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            runCatching { JSONObject(text) }.getOrElse { error("供电系统返回异常，请稍后重试") }
+            val json = runCatching { JSONObject(text) }.getOrElse { error("供电系统返回异常，请稍后重试") }
+            // The gateway reports an expired token inside a 200 response body.
+            if (isDormAuthFailure(json)) {
+                DormPowerAuth.clear()
+                throw DormPowerAuthRequiredException()
+            }
+            json
         } finally {
             connection.disconnect()
         }
     }
 }
+
+private fun isDormAuthFailure(json: JSONObject): Boolean =
+    json.optInt("code") in setOf(401, 403) || json.optString("returncode") in setOf("401", "403")

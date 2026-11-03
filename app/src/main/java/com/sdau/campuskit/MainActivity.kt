@@ -29,6 +29,7 @@ import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
+import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.LayerDrawable
 import android.animation.ValueAnimator
 import android.media.MediaScannerConnection
@@ -46,6 +47,7 @@ import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import android.view.ViewConfiguration
 import android.view.VelocityTracker
 import android.view.animation.PathInterpolator
@@ -55,6 +57,7 @@ import android.view.WindowManager
 import android.net.Uri
 import android.provider.Settings
 import android.provider.MediaStore
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ImageView
@@ -74,6 +77,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.core.view.doOnAttach
 import androidx.core.view.doOnDetach
 import com.google.android.material.card.MaterialCardView
 import com.google.android.material.textfield.TextInputEditText
@@ -82,6 +86,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import com.google.android.material.textfield.MaterialAutoCompleteTextView
 import java.text.SimpleDateFormat
+import java.time.LocalDate
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
@@ -478,7 +483,16 @@ class MainActivity : ComponentActivity() {
         if (hasLocalCourseCache()) showSchedulePage() else if (restoreLastPublicSchedule()) showSchedulePage() else showLoginPage(false)
         reminderBackgroundGuide.restoreState(state?.getBundle("reminder_background_guide"))
         checkForOnlineUpdate()
+        SchoolCalendarConfig.refreshAsync(this) { onSchoolCalendarUpdated() }
         window.decorView.post(::hideSystemNavigationBar)
+    }
+
+    // A cloud calendar that arrives after the first render changes both the week number and
+    // which courses fall on a holiday, so the visible page is rebuilt.
+    private fun onSchoolCalendarUpdated() {
+        if (isFinishing || isDestroyed || onLoginPage) return
+        scheduleCalendarKey = null
+        refreshScheduleCalendar()
     }
 
     private fun checkForOnlineUpdate() {
@@ -545,7 +559,10 @@ class MainActivity : ComponentActivity() {
             else -> json.optString("changelog", "")
         }
         val announcementEnabled = json.optInt("ggkg", 0) != 0
-        val announcementInfo = json.optString("gginfo", "")
+        // 公告正文里 ### 表示换行，#### 表示换行并多空一行；更长的连续 # 按两个换行处理。
+        val announcementInfo = json.optString("gginfo", "").replace(Regex("""#{3,}""")) { run ->
+            if (run.value.length == 3) "\n" else "\n\n"
+        }
         // tpinfo 支持多张图片：JSON 数组，或用空格/逗号/换行分隔的多个 URL。
         val announcementImageUrls = json.optJSONArray("tpinfo")?.let { items ->
             (0 until items.length()).mapNotNull { items.optString(it).trim().takeIf(String::isNotEmpty) }
@@ -1274,7 +1291,295 @@ class MainActivity : ComponentActivity() {
             val params = card.layoutParams
             if (width > 0 && params.width != width) { params.width = width; card.layoutParams = params }
         }
-        return scroll
+        val root = FrameLayout(this)
+        root.addView(scroll, matchParentParams())
+        val settingsButton = MaterialCardView(this).apply {
+            radius = dp(26).toFloat()
+            cardElevation = if (activeThemeColors.isDark) 0f else dp(3).toFloat()
+            setCardBackgroundColor(activeThemeColors.surface)
+            setStrokeColor(activeThemeColors.cardOutline)
+            strokeWidth = dp(1)
+            isClickable = true
+            isFocusable = true
+            contentDescription = "学期开始时间设置"
+            setOnClickListener { showTermCalendarDialog() }
+        }
+        settingsButton.addView(
+            ImageView(this).apply {
+                setImageResource(R.drawable.ic_radial_settings)
+                // Same gear as the schedule page, but neutral: white on dark, black on light.
+                imageTintList = ColorStateList.valueOf(
+                    if (activeThemeColors.isDark) Color.WHITE else Color.BLACK
+                )
+            },
+            FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER)
+        )
+        val settingsParams = FrameLayout.LayoutParams(dp(52), dp(52), Gravity.BOTTOM or Gravity.END).apply {
+            rightMargin = dp(22)
+            bottomMargin = dp(28)
+        }
+        root.addView(settingsButton, settingsParams)
+        ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
+            settingsParams.bottomMargin =
+                dp(28) + insets.getInsets(WindowInsetsCompat.Type.systemBars()).bottom
+            settingsButton.layoutParams = settingsParams
+            insets
+        }
+        // adjustResize shrinks this view while the keyboard is up. Remembering the tallest layout
+        // lets the docked gear follow the keyboard exactly, instead of guessing from focus.
+        var tallestHeight = 0
+        val keyboardWatcher = ViewTreeObserver.OnGlobalLayoutListener {
+            if (!root.isAttachedToWindow) return@OnGlobalLayoutListener
+            val height = root.height
+            if (height <= 0) return@OnGlobalLayoutListener
+            if (height > tallestHeight) tallestHeight = height
+            settingsButton.visibility =
+                if (tallestHeight - height > dp(120)) View.GONE else View.VISIBLE
+        }
+        root.doOnAttach { root.viewTreeObserver.addOnGlobalLayoutListener(keyboardWatcher) }
+        root.doOnDetach {
+            if (root.viewTreeObserver.isAlive) {
+                root.viewTreeObserver.removeOnGlobalLayoutListener(keyboardWatcher)
+            }
+        }
+        root.post { ViewCompat.requestApplyInsets(root) }
+        return root
+    }
+
+    private var termCalendarOverlay: View? = null
+
+    /** 登录页右下角入口：开学日期从云端导入，并允许手动修正个别学期。 */
+    private fun showTermCalendarDialog() {
+        if (termCalendarOverlay != null || isFinishing || isDestroyed) return
+        val terms = calendarConfigTerms()
+        if (terms.isEmpty()) {
+            showLiquidToast("暂无可配置的学期", visual = LiquidToastVisual.TEXT)
+            return
+        }
+        val colors = activeThemeColors
+        val overlay = FrameLayout(this).apply {
+            setBackgroundColor(0x59000000)
+            isClickable = true
+            setOnClickListener { hideTermCalendarDialog() }
+        }
+        val card = surfaceCard(dp(24).toFloat()).apply {
+            setCardBackgroundColor(colors.surface)
+            setStrokeColor(colors.cardOutline)
+            isClickable = true
+        }
+        val content = verticalLayout().apply { setPadding(dp(22), dp(20), dp(22), dp(20)) }
+
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            isBaselineAligned = false
+        }
+        header.addView(
+            text("学期开始时间", 20f, colors.primaryText, Typeface.BOLD),
+            LinearLayout.LayoutParams(0, -2, 1f)
+        )
+        val status = text("", 12f, colors.accent, Typeface.NORMAL).apply {
+            visibility = View.GONE
+            setLineSpacing(dp(2).toFloat(), 1f)
+        }
+        val cloudButton = text("从云端读取", 13f, colors.accent, Typeface.BOLD).apply {
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            isClickable = true
+        }
+        header.addView(cloudButton)
+        val closeButton = MaterialCardView(this).apply {
+            radius = dp(19).toFloat()
+            cardElevation = 0f
+            setCardBackgroundColor(Color.TRANSPARENT)
+            setStrokeColor(colors.outline)
+            strokeWidth = dp(1)
+            isClickable = true
+            contentDescription = "关闭"
+            setOnClickListener { hideTermCalendarDialog() }
+        }
+        closeButton.addView(
+            ImageView(this).apply {
+                setImageResource(R.drawable.ic_close)
+                imageTintList = ColorStateList.valueOf(colors.secondaryText)
+                setPadding(dp(8), dp(8), dp(8), dp(8))
+            },
+            FrameLayout.LayoutParams(dp(38), dp(38), Gravity.CENTER)
+        )
+        header.addView(closeButton, LinearLayout.LayoutParams(dp(38), dp(38)))
+        content.addView(header)
+        content.addView(
+            text(
+                "日期规范：yyyy-MM-dd",
+                12f,
+                colors.secondaryText,
+                Typeface.NORMAL
+            ).apply { setLineSpacing(dp(2).toFloat(), 1f) },
+            spacedParams(dp(8))
+        )
+
+        val fields = LinkedHashMap<String, EditText>()
+        val rows = verticalLayout()
+        terms.forEach { term ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                isBaselineAligned = false
+                setPadding(0, dp(3), 0, dp(3))
+            }
+            row.addView(
+                text(term, 15f, colors.primaryText, Typeface.NORMAL),
+                LinearLayout.LayoutParams(0, -2, 1f)
+            )
+            val field = EditText(this).apply {
+                setText(initialTermCalendarText(term))
+                textSize = 14f
+                setTextColor(colors.primaryText)
+                setHintTextColor(colors.secondaryText)
+                gravity = Gravity.CENTER_VERTICAL
+                includeFontPadding = false
+                setSingleLine(true)
+                inputType = InputType.TYPE_CLASS_DATETIME
+                setPadding(dp(12), 0, dp(12), 0)
+                background = termCalendarFieldBackground(colors)
+            }
+            row.addView(field, LinearLayout.LayoutParams(dp(140), dp(40)))
+            fields[term] = field
+            rows.addView(row)
+        }
+        val scroller = ScrollView(this).apply {
+            isFillViewport = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(rows, FrameLayout.LayoutParams(-1, -2))
+        }
+        // A short list must not leave a large empty gap, so the viewport grows with the rows.
+        val maxListHeight = (resources.displayMetrics.heightPixels / resources.displayMetrics.density * 0.34f)
+            .toInt().coerceIn(170, 330)
+        val listHeight = minOf(maxListHeight, terms.size * 46 + 4).coerceAtLeast(48)
+        content.addView(scroller, LinearLayout.LayoutParams(-1, dp(listHeight)).apply { topMargin = dp(4) })
+        content.addView(status, spacedParams(dp(4)))
+        content.addView(
+            LiquidTintedActionButtonView(this, "保存", 52) {
+                saveTermCalendarChanges(terms, fields)
+            },
+            LinearLayout.LayoutParams(-1, dp(52)).apply { topMargin = dp(10) }
+        )
+
+        cloudButton.setOnClickListener {
+            if (cloudButton.tag == "loading") return@setOnClickListener
+            cloudButton.tag = "loading"
+            cloudButton.text = "读取中…"
+            cloudButton.isEnabled = false
+            status.visibility = View.VISIBLE
+            status.setTextColor(colors.secondaryText)
+            status.text = "正在从云端读取…"
+            SchoolCalendarConfig.refreshAsync(this, force = true) { success ->
+                cloudButton.tag = null
+                cloudButton.text = "从云端读取"
+                cloudButton.isEnabled = true
+                if (termCalendarOverlay == null) return@refreshAsync
+                if (!success) {
+                    status.setTextColor(colors.error)
+                    status.text = "读取失败，请检查网络后重试"
+                    return@refreshAsync
+                }
+                terms.forEach { term ->
+                    val field = fields[term] ?: return@forEach
+                    field.setText(SchoolCalendarConfig.cloudTermStart(term)?.toString().orEmpty())
+                }
+                status.setTextColor(colors.accent)
+                status.text = "已从云端导入"
+            }
+        }
+
+        card.addView(content, FrameLayout.LayoutParams(-1, -2))
+        val cardWidth = minOf(resources.displayMetrics.widthPixels - dp(48), dp(460)).coerceAtLeast(dp(260))
+        overlay.addView(card, FrameLayout.LayoutParams(cardWidth, -2, Gravity.CENTER))
+        pageHost.addView(overlay, matchParentParams())
+        termCalendarOverlay = overlay
+        overlay.alpha = 0f
+        overlay.animate().alpha(1f).setDuration(160).start()
+        // First launch can open this before the background sync finished. Fill the
+        // still-empty rows from the cache/cloud without touching what the user typed.
+        SchoolCalendarConfig.refreshAsync(this) { success ->
+            if (!success || termCalendarOverlay == null) return@refreshAsync
+            terms.forEach { term ->
+                val edit = fields[term] ?: return@forEach
+                if (edit.isFocused || edit.text?.isNotEmpty() == true) return@forEach
+                SchoolCalendarConfig.cloudTermStart(term)?.let { edit.setText(it.toString()) }
+            }
+        }
+    }
+
+    private fun hideTermCalendarDialog() {
+        val overlay = termCalendarOverlay ?: return
+        hideKeyboard()
+        overlay.animate().alpha(0f).setDuration(130).withEndAction {
+            pageHost.removeView(overlay)
+            if (termCalendarOverlay === overlay) termCalendarOverlay = null
+        }.start()
+    }
+
+    private fun calendarConfigTerms(): List<String> {
+        val current = inferredCurrentTerm()
+        // Only the account that actually signed in last decides the cohort. Text typed into the
+        // login form must not change the calendar until that account logs in successfully.
+        val account = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .getString(KEY_ACCOUNT, "")
+            .orEmpty()
+        // From the enrolment year through the current academic year; future years are omitted
+        // because their start dates are not known yet.
+        AcademicTermCalendar.termsUpToCurrentYear(account)?.let { return it }
+        // No account has signed in yet: only the term the app is in is configurable.
+        return listOf(current)
+    }
+
+    private fun initialTermCalendarText(term: String): String =
+        (SchoolCalendarConfig.localTermStart(term) ?: SchoolCalendarConfig.cloudTermStart(term))
+            ?.toString()
+            .orEmpty()
+
+    private fun termCalendarFieldBackground(colors: CampusAndroidColors): Drawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(12).toFloat()
+            setColor(colors.surface)
+            setStroke(dp(1), colors.outline)
+        }
+
+    private fun saveTermCalendarChanges(terms: List<String>, fields: Map<String, EditText>) {
+        val changes = LinkedHashMap<String, LocalDate?>()
+        for (term in terms) {
+            val field = fields[term] ?: continue
+            val raw = field.text?.toString()?.trim().orEmpty()
+            if (raw.isEmpty()) {
+                changes[term] = null
+                continue
+            }
+            val date = parseCalendarDate(raw)
+            if (date == null) {
+                showLiquidToast(
+                    message = "$term 的日期格式不正确，应为 yyyy-MM-dd",
+                    visual = LiquidToastVisual.ERROR
+                )
+                field.requestFocus()
+                return
+            }
+            // An untouched row keeps following the cloud copy.
+            changes[term] = if (date == SchoolCalendarConfig.cloudTermStart(term)) null else date
+        }
+        SchoolCalendarConfig.saveLocalTerms(this, changes)
+        hideTermCalendarDialog()
+        showLiquidToast("已保存学期开始时间", visual = LiquidToastVisual.SUCCESS)
+    }
+
+    private fun parseCalendarDate(raw: String): LocalDate? {
+        val parts = raw.trim().split('-', '/', '.').map { it.trim() }
+        if (parts.size != 3) return null
+        val year = parts[0].toIntOrNull() ?: return null
+        val month = parts[1].toIntOrNull() ?: return null
+        val day = parts[2].toIntOrNull() ?: return null
+        if (year !in 2000..2100 || month !in 1..12 || day !in 1..31) return null
+        return runCatching { LocalDate.of(year, month, day) }.getOrNull()
     }
 
     private fun buildLoginModeForm(mode: LoginMode): View {
@@ -1893,6 +2198,8 @@ class MainActivity : ComponentActivity() {
                 CampusRadialQuickAction.TRAINING_PLAN -> showTrainingPlanPage()
                 CampusRadialQuickAction.GRADE_EXAM -> showGradeExamPage()
                 CampusRadialQuickAction.DORM_ELECTRICITY -> showDormElectricityPage()
+                CampusRadialQuickAction.LIBRARY_RESERVATION -> openLibraryReservation()
+                CampusRadialQuickAction.SMART_LOCK -> openSmartLockSystem()
             }
         }
         radialSwitcher = radial
@@ -2239,7 +2546,7 @@ class MainActivity : ComponentActivity() {
         return scroll
     }
 
-    private fun buildAcademicEmptyState(
+    internal fun buildAcademicEmptyState(
         type: EmptyAcademicState,
         title: String,
         description: String
@@ -3777,13 +4084,18 @@ class MainActivity : ComponentActivity() {
                 context = this,
                 pageSnapshot = pageSnapshot,
                 title = "更新课表",
-                message = "是否从教务系统重新获取并更新当前学期课表？",
-                cancelLabel = "取消",
-                confirmLabel = "确认更新",
+                message = "是否保留自定义的课程？",
+                cancelLabel = "舍弃",
+                confirmLabel = "保留",
                 onDismiss = { hideRefreshScheduleConfirmation() },
                 onConfirm = {
                     hideRefreshScheduleConfirmation {
-                        refreshPersonalSchedule()
+                        refreshPersonalSchedule(keepCustomCourses = true)
+                    }
+                },
+                cancelAction = {
+                    hideRefreshScheduleConfirmation {
+                        refreshPersonalSchedule(keepCustomCourses = false)
                     }
                 }
             )
@@ -4469,7 +4781,14 @@ class MainActivity : ComponentActivity() {
     }
 
 
-    private fun refreshPersonalSchedule() {
+    /**
+     * Re-reads the current term from the portal.
+     *
+     * @param keepCustomCourses true keeps the courses the user added by hand; false
+     * leaves them out of the refreshed schedule and clears the custom-course cache,
+     * so they do not come back on the next launch either.
+     */
+    private fun refreshPersonalSchedule(keepCustomCourses: Boolean = true) {
         if (scheduleRefreshRunning || viewingPublicSchedule) return
         val preferences = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         val account = preferences.getString(KEY_ACCOUNT, "").orEmpty()
@@ -4484,15 +4803,17 @@ class MainActivity : ComponentActivity() {
             return
         }
         if (account == "114514") {
+            val customCourses = if (keepCustomCourses) loadCustomCourseCache() else emptyList()
             val refreshedCourses = recolorCourses(
-                preserveCourseNotes(loadImportedCourseCache(), sampleCourses()) +
-                    loadCustomCourseCache(),
+                preserveCourseNotes(loadImportedCourseCache(), sampleCourses()) + customCourses,
                 term = term,
                 refreshMapping = true
             )
             saveCourseCache(refreshedCourses, account, term)
-            if (refreshedCourses.any(Course::isCustom)) {
-                saveCustomCourseCache(refreshedCourses)
+            if (keepCustomCourses) {
+                if (customCourses.isNotEmpty()) saveCustomCourseCache(refreshedCourses)
+            } else {
+                saveCustomCourseCache(emptyList())
             }
             scheduleGrid?.setCourses(refreshedCourses)
             showLiquidToast("课表已更新", LiquidToastVisual.SUCCESS, 1_800L)
@@ -4530,17 +4851,19 @@ class MainActivity : ComponentActivity() {
                         sessionGeneration != academicSessionGeneration ||
                         !isActiveAcademicSession(account, term)
                     ) return@runOnUiThread
+                    val customCourses = if (keepCustomCourses) loadCustomCourseCache() else emptyList()
                     val refreshedCourses = recolorCourses(
                         // 刷新会用教务系统的新课程覆盖本地缓存，这里先把已有备注
                         // 按同名/同教室/同记录合并回来，避免刷新后备注丢失。
-                        preserveCourseNotes(loadImportedCourseCache(), coursesFromSystem) +
-                            loadCustomCourseCache(),
+                        preserveCourseNotes(loadImportedCourseCache(), coursesFromSystem) + customCourses,
                         term = term,
                         refreshMapping = true
                     )
                     saveCourseCache(refreshedCourses, account, term)
-                    if (refreshedCourses.any(Course::isCustom)) {
-                        saveCustomCourseCache(refreshedCourses)
+                    if (keepCustomCourses) {
+                        if (customCourses.isNotEmpty()) saveCustomCourseCache(refreshedCourses)
+                    } else {
+                        saveCustomCourseCache(emptyList())
                     }
                     scheduleGrid?.setCourses(refreshedCourses)
                     showLiquidToast("课表已更新", LiquidToastVisual.SUCCESS, 2_000L)
@@ -4824,6 +5147,169 @@ class MainActivity : ComponentActivity() {
             .setDuration(180L)
             .withEndAction { pageHost.removeView(overlay) }
             .start()
+    }
+
+    // ---- 统一身份认证（智能门锁、图书馆预约共用一份凭据） ----
+    private var unifiedAuthOverlay: UnifiedAuthWebViewPage? = null
+    private var unifiedAuthDialogOverlay: View? = null
+
+    private fun unifiedAuthPreferences() = getSharedPreferences("unified_auth", MODE_PRIVATE)
+
+    private fun unifiedAuthCredentials(): Pair<String, String> {
+        val preferences = unifiedAuthPreferences()
+        return preferences.getString("account", "").orEmpty() to
+            preferences.getString("password", "").orEmpty()
+    }
+
+    private fun openSmartLockSystem() = openUnifiedAuthPage("智能门锁", SMART_LOCK_URL)
+
+    private fun openLibraryReservation() = openUnifiedAuthPage("图书馆预约", LIBRARY_RESERVATION_URL)
+
+    /**
+     * 统一身份认证的密码不一定等于课表（教务）密码，所以单独保存在本机；
+     * 两个入口共用一份，任一入口配置过，另一个直接读取。
+     */
+    private fun openUnifiedAuthPage(title: String, url: String) {
+        if (unifiedAuthOverlay != null) return
+        val (account, password) = unifiedAuthCredentials()
+        if (account.isBlank() || password.isBlank()) {
+            showUnifiedAuthDialog { _, _ -> openUnifiedAuthPage(title, url) }
+            return
+        }
+        val page = UnifiedAuthWebViewPage(
+            context = this,
+            title = title,
+            startUrl = url,
+            account = account,
+            password = password,
+            onClose = ::hideUnifiedAuthPage,
+            onSettings = {
+                showUnifiedAuthDialog { newAccount, newPassword ->
+                    unifiedAuthOverlay?.updateCredentials(newAccount, newPassword)
+                }
+            }
+        )
+        unifiedAuthOverlay = page
+        pageHost.addView(page, matchParentParams())
+        page.alpha = 0f
+        page.animate().alpha(1f).setDuration(200L).start()
+        setUnifiedAuthPageSystemBars(true)
+    }
+
+    private fun hideUnifiedAuthPage() {
+        val overlay = unifiedAuthOverlay ?: return
+        unifiedAuthOverlay = null
+        hideUnifiedAuthDialog()
+        setUnifiedAuthPageSystemBars(false)
+        overlay.animate().alpha(0f).setDuration(160L).withEndAction {
+            pageHost.removeView(overlay)
+            overlay.release()
+        }.start()
+    }
+
+    /**
+     * 网页页是整屏的，打开时连系统状态栏一起收起；关闭后恢复页面原有的系统栏样式。
+     */
+    private fun setUnifiedAuthPageSystemBars(active: Boolean) {
+        if (active) {
+            WindowCompat.setDecorFitsSystemWindows(window, true)
+            WindowCompat.getInsetsController(window, window.decorView)
+                .hide(WindowInsetsCompat.Type.statusBars())
+            window.decorView.requestLayout()
+        } else {
+            // Hiding a bar is not undone by setting colors alone; show it explicitly first.
+            WindowCompat.getInsetsController(window, window.decorView)
+                .show(WindowInsetsCompat.Type.statusBars())
+            restorePageSystemBars()
+        }
+    }
+
+    private fun showUnifiedAuthDialog(onSaved: (String, String) -> Unit) {
+        if (unifiedAuthDialogOverlay != null || isFinishing || isDestroyed) return
+        val colors = activeThemeColors
+        val (savedAccount, savedPassword) = unifiedAuthCredentials()
+        val overlay = FrameLayout(this).apply {
+            setBackgroundColor(0x59000000)
+            isClickable = true
+            setOnClickListener { hideUnifiedAuthDialog() }
+        }
+        val card = surfaceCard(dp(24).toFloat()).apply {
+            setCardBackgroundColor(colors.surface)
+            setStrokeColor(colors.cardOutline)
+            isClickable = true
+        }
+        val content = verticalLayout().apply { setPadding(dp(22), dp(20), dp(22), dp(20)) }
+        content.addView(
+            text("统一身份认证", 20f, colors.primaryText, Typeface.BOLD),
+            LinearLayout.LayoutParams(-1, -2)
+        )
+        content.addView(
+            text(
+                "智能门锁和图书馆预约共用这份账号密码（与课表登录不一定相同），只保存在本机。",
+                12f,
+                colors.secondaryText,
+                Typeface.NORMAL
+            ).apply { setLineSpacing(dp(3).toFloat(), 1f) },
+            matchWrapParams().apply {
+                topMargin = dp(10)
+                bottomMargin = dp(16)
+            }
+        )
+        val accountBox = inputBox("学号")
+        val accountInput = input(InputType.TYPE_CLASS_TEXT).apply {
+            setText(savedAccount)
+            imeOptions = EditorInfo.IME_ACTION_NEXT
+        }
+        accountBox.addView(accountInput)
+        content.addView(accountBox, matchWrapParams().apply { bottomMargin = dp(14) })
+        val passwordBox = inputBox("密码")
+        val passwordInput = input(InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD).apply {
+            setText(savedPassword)
+            imeOptions = EditorInfo.IME_ACTION_DONE
+        }
+        passwordBox.endIconMode = TextInputLayout.END_ICON_PASSWORD_TOGGLE
+        passwordBox.addView(passwordInput)
+        content.addView(passwordBox, spacedParams(dp(12)))
+        val status = text("", 12f, colors.error, Typeface.NORMAL).apply {
+            visibility = View.GONE
+        }
+        content.addView(status, spacedParams(dp(6)))
+        fun saveCredentials() {
+            val account = accountInput.text?.toString()?.trim().orEmpty()
+            val password = passwordInput.text?.toString().orEmpty()
+            if (account.isEmpty() || password.isEmpty()) {
+                status.visibility = View.VISIBLE
+                status.text = "请填写账号和密码"
+                return
+            }
+            unifiedAuthPreferences().edit()
+                .putString("account", account)
+                .putString("password", password)
+                .apply()
+            hideUnifiedAuthDialog()
+            showLiquidToast("已保存统一身份认证账号", LiquidToastVisual.SUCCESS)
+            onSaved(account, password)
+        }
+        content.addView(
+            LiquidTintedActionButtonView(this, "保存", 52) { saveCredentials() },
+            LinearLayout.LayoutParams(-1, dp(52)).apply { topMargin = dp(10) }
+        )
+
+        card.addView(content, FrameLayout.LayoutParams(-1, -2))
+        val width = minOf(resources.displayMetrics.widthPixels - dp(48), dp(460)).coerceAtLeast(dp(260))
+        overlay.addView(card, FrameLayout.LayoutParams(width, -2, Gravity.CENTER))
+        pageHost.addView(overlay, matchParentParams())
+        unifiedAuthDialogOverlay = overlay
+        overlay.alpha = 0f
+        overlay.animate().alpha(1f).setDuration(160).start()
+    }
+
+    private fun hideUnifiedAuthDialog() {
+        val overlay = unifiedAuthDialogOverlay ?: return
+        unifiedAuthDialogOverlay = null
+        overlay.animate().alpha(0f).setDuration(140).withEndAction {
+            pageHost.removeView(overlay)
+        }.start()
     }
 
     private fun showGradeExamPage() {
@@ -7945,6 +8431,10 @@ class MainActivity : ComponentActivity() {
             hideAppearanceDialog()
             return
         }
+        if (termCalendarOverlay != null) {
+            hideTermCalendarDialog()
+            return
+        }
         if (scoreIntervalOverlay != null) {
             hideScoreUpdateIntervalPicker()
             return
@@ -7973,6 +8463,16 @@ class MainActivity : ComponentActivity() {
         }
         if (gradeExamOverlay != null) {
             hideGradeExamPage()
+            return
+        }
+        if (unifiedAuthDialogOverlay != null) {
+            hideUnifiedAuthDialog()
+            return
+        }
+        if (unifiedAuthOverlay != null) {
+            // 先让网页自己后退（CAS 登录页 → 目标系统首页），到根页再关闭。
+            if (unifiedAuthOverlay?.goBack() == true) return
+            hideUnifiedAuthPage()
             return
         }
         if (actionMenuOverlay != null) {
@@ -8067,7 +8567,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private enum class EmptyAcademicState { EXAMS, GRADES, ROOMS }
+    internal enum class EmptyAcademicState { EXAMS, GRADES, ROOMS, GRADE_EXAMS }
 
     private inner class AcademicEmptyIllustration(
         context: Context,
@@ -8086,6 +8586,7 @@ class MainActivity : ComponentActivity() {
                 EmptyAcademicState.EXAMS -> "暂无考试安排"
                 EmptyAcademicState.GRADES -> "暂无课程成绩"
                 EmptyAcademicState.ROOMS -> "暂无空闲教室"
+                EmptyAcademicState.GRADE_EXAMS -> "暂无等级考试成绩"
             }
         }
 
@@ -8099,6 +8600,7 @@ class MainActivity : ComponentActivity() {
                 EmptyAcademicState.EXAMS -> drawEmptyExam(canvas, cx, cy)
                 EmptyAcademicState.GRADES -> drawEmptyGrades(canvas, cx, cy)
                 EmptyAcademicState.ROOMS -> drawEmptyRooms(canvas, cx, cy, true)
+                EmptyAcademicState.GRADE_EXAMS -> drawEmptyExam(canvas, cx, cy)
             }
         }
 
@@ -10641,6 +11143,8 @@ class MainActivity : ComponentActivity() {
         scoreDetailOverlay = null
         trainingPlanRequestGeneration++
         trainingPlanOverlay = null
+        unifiedAuthOverlay?.release()
+        unifiedAuthOverlay = null
         gradeExamRequestGeneration++
         gradeExamOverlay = null
         scoreReminderOverlay?.releaseSnapshot()
@@ -10689,6 +11193,9 @@ class MainActivity : ComponentActivity() {
         private const val NOTIFICATION_PERMISSION_REQUEST = 3001
         private const val DORM_QR_SAVE_PERMISSION_REQUEST = 3002
         private const val PREFS_NAME = "offline_login"
+        private const val SMART_LOCK_URL = "http://xgznms.sdau.edu.cn/auth/"
+        private const val LIBRARY_RESERVATION_URL =
+            "https://auths.sdau.edu.cn/authserver/login?service=http%3A%2F%2Freserv.sdau.edu.cn%2Fapi%2Fcas%2Fcas"
         private const val KEY_ACCOUNT = "account"
         private const val KEY_PASSWORD = "password"
         private const val KEY_PASSWORD_PREFIX = "password_cache"

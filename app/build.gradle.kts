@@ -1,4 +1,4 @@
-import java.util.Properties
+﻿import java.util.Properties
 
 plugins {
     id("com.android.application")
@@ -21,8 +21,8 @@ android {
         applicationId = "com.sdau.campuskit"
         minSdk = 26
         targetSdk = 34
-        versionCode = 20
-        versionName = "0.4.5"
+        versionCode = 21
+        versionName = "0.4.6"
         androidResources.localeFilters += arrayOf("zh", "en")
     }
 
@@ -60,6 +60,13 @@ android {
             isShrinkResources = false
             matchingFallbacks += "release"
         }
+    }
+
+    // lintVital crashes inside AGP 9.3.2's K2/FIR analysis ("Unexpected owner function: null"),
+    // so release builds skip it instead of failing every `assembleRelease`.
+    // Run `./gradlew lint` explicitly when a full lint report is wanted.
+    lint {
+        checkReleaseBuilds = false
     }
 
     compileOptions {

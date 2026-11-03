@@ -34,12 +34,14 @@ import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import com.kyant.backdrop.Backdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.kyant.backdrop.drawBackdrop
@@ -110,63 +112,76 @@ private fun GradeExamPage(
             pageBackgroundScrim = pageBackgroundScrim,
             pageGradient = Brush.linearGradient(theme.pageGradient)
         )
-        LazyColumn(
-            modifier = Modifier.fillMaxSize().statusBarsPadding(),
-            contentPadding = PaddingValues(start = 20.dp, top = 7.dp, end = 20.dp, bottom = 38.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
-            item("grade_exam_header") {
+        val isEmptyContent = state is GradeExamUiState.Content && state.records.isEmpty()
+        if (isEmptyContent) {
+            // 与"考试安排""课程成绩"页一致：标题栏下方整块区域里居中摆放空状态，
+            // 而不是像列表项那样贴在顶部。
+            Column(
+                Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .padding(start = 20.dp, top = 7.dp, end = 20.dp, bottom = 38.dp)
+            ) {
                 GradeExamHeader(
                     primary = primary,
                     shadow = shadow,
-                    loading = state is GradeExamUiState.Loading,
+                    loading = false,
                     onBack = onBack,
                     onRefresh = onRefresh
                 )
-            }
-            when (state) {
-                GradeExamUiState.Loading -> Unit
-                is GradeExamUiState.Error -> item("grade_exam_error") {
-                    GradeExamMessageCard(backdrop) {
-                        androidx.compose.foundation.text.BasicText(
-                            "等级考试查询失败",
-                            style = TextStyle(primary, 19.sp, FontWeight.Bold, shadow = shadow)
-                        )
-                        androidx.compose.foundation.text.BasicText(
-                            state.message,
-                            style = TextStyle(secondary, 13.sp, FontWeight.Medium, shadow = shadow)
-                        )
-                        CampusLiquidButton(
-                            onClick = onRefresh,
-                            backdrop = backdrop,
-                            style = LiquidButtonStyle.TINTED,
-                            enabled = true,
-                            allowDragDeformation = false,
-                            modifier = Modifier.fillMaxWidth(),
-                            height = 48.dp
-                        ) {
-                            androidx.compose.foundation.text.BasicText(
-                                "重新查询",
-                                style = TextStyle(Color.White, 16.sp, FontWeight.SemiBold)
-                            )
-                        }
-                    }
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    contentAlignment = Alignment.Center
+                ) {
+                    GradeExamAcademicEmptyState()
                 }
-                is GradeExamUiState.Content -> {
-                    if (state.records.isEmpty()) {
-                        item("grade_exam_empty") {
-                            GradeExamMessageCard(backdrop) {
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize().statusBarsPadding(),
+                contentPadding = PaddingValues(start = 20.dp, top = 7.dp, end = 20.dp, bottom = 38.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                item("grade_exam_header") {
+                    GradeExamHeader(
+                        primary = primary,
+                        shadow = shadow,
+                        loading = state is GradeExamUiState.Loading,
+                        onBack = onBack,
+                        onRefresh = onRefresh
+                    )
+                }
+                when (state) {
+                    GradeExamUiState.Loading -> Unit
+                    is GradeExamUiState.Error -> item("grade_exam_error") {
+                        GradeExamMessageCard(backdrop) {
+                            androidx.compose.foundation.text.BasicText(
+                                "等级考试查询失败",
+                                style = TextStyle(primary, 19.sp, FontWeight.Bold, shadow = shadow)
+                            )
+                            androidx.compose.foundation.text.BasicText(
+                                state.message,
+                                style = TextStyle(secondary, 13.sp, FontWeight.Medium, shadow = shadow)
+                            )
+                            CampusLiquidButton(
+                                onClick = onRefresh,
+                                backdrop = backdrop,
+                                style = LiquidButtonStyle.TINTED,
+                                enabled = true,
+                                allowDragDeformation = false,
+                                modifier = Modifier.fillMaxWidth(),
+                                height = 48.dp
+                            ) {
                                 androidx.compose.foundation.text.BasicText(
-                                    "暂无等级考试成绩",
-                                    style = TextStyle(primary, 19.sp, FontWeight.Bold, shadow = shadow)
-                                )
-                                androidx.compose.foundation.text.BasicText(
-                                    "查询到的等级考试成绩会显示在这里",
-                                    style = TextStyle(secondary, 13.sp, FontWeight.Medium, shadow = shadow)
+                                    "重新查询",
+                                    style = TextStyle(Color.White, 16.sp, FontWeight.SemiBold)
                                 )
                             }
                         }
-                    } else {
+                    }
+                    is GradeExamUiState.Content -> {
                         item("grade_exam_count") {
                             androidx.compose.foundation.text.BasicText(
                                 "共 ${state.records.size} 条记录",
@@ -387,6 +402,27 @@ private fun gradeExamSortKey(raw: String): Int {
     val month = match.groupValues[2].toIntOrNull()?.coerceIn(1, 12) ?: 0
     val day = match.groupValues.getOrNull(3)?.toIntOrNull()?.coerceIn(0, 31) ?: 0
     return year * 10_000 + month * 100 + day
+}
+
+/**
+ * 空状态与"考试安排""课程成绩"页面共用同一套实现（插画 + 标题 + 说明），
+ * 直接复用 MainActivity 的构建方法，三处样式不会各自漂移。
+ */
+@Composable
+private fun GradeExamAcademicEmptyState() {
+    val activity = LocalContext.current as? MainActivity
+    if (activity != null) {
+        AndroidView(
+            factory = {
+                activity.buildAcademicEmptyState(
+                    MainActivity.EmptyAcademicState.GRADE_EXAMS,
+                    "暂无等级考试成绩",
+                    "查询到的等级考试成绩会显示在这里"
+                )
+            },
+            modifier = Modifier.fillMaxWidth()
+        )
+    }
 }
 
 private fun gradeExamTextShadow(palette: ScheduleTextPalette): Shadow? {

@@ -3,5 +3,7 @@
     <base-config cleartextTrafficPermitted="false" />
     <domain-config cleartextTrafficPermitted="true">
         <domain includeSubdomains="true">gysd.sdau.edu.cn</domain>
+        <domain includeSubdomains="true">xgznms.sdau.edu.cn</domain>
+        <domain includeSubdomains="true">reserv.sdau.edu.cn</domain>
     </domain-config>
 </network-security-config>

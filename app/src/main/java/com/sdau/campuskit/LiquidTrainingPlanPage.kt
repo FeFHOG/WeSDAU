@@ -183,21 +183,15 @@ private fun TrainingPlanPage(
                             shadow = shadow
                         )
                     }
-                    val orderedCategories = listOf(
-                        "学科基础课组",
-                        "通识必修课",
-                        "实践教学环节",
-                        "专业核心课",
-                        "专业方向课",
-                        "艺术审美类",
-                        "耕读教育类",
-                        "体育健康类",
-                        "四史教育类"
-                    )
-                    val order = orderedCategories.withIndex().associate { it.value to it.index }
+                    // 解析结果已按教务系统的类别顺序排列（新版页面先列类别再分块列课程），
+                    // 这里保持原顺序即可。
+                    // LazyColumn keys must be unique: a duplicated category would otherwise
+                    // crash with "Key ... was already used" as soon as the second copy is
+                    // composed while scrolling.
                     val categoryItems = state.result.items
                         .filterNot { it.category == "其它" }
-                        .sortedBy { order[it.category] ?: Int.MAX_VALUE }
+                        .filter { it.hasTrainingPlanContent() }
+                        .distinctBy { it.category }
                     items(
                         items = categoryItems,
                         key = { item -> "training_plan_category_${item.category}" }
@@ -362,8 +356,10 @@ private fun TrainingPlanCategoryCard(
     val accent = trainingPlanCategoryColor(item.category, themeColors.isDark)
     val categoryCodes = trainingPlanCategoryCodes(item.category)
     val subjectVisibleCategories = setOf(
-        "学科基础课组", "通识必修课", "实践教学环节", "专业核心课",
-        "专业方向课", "艺术审美类", "耕读教育类", "四史教育类", "体育健康类"
+        "学科交叉课", "公共基础", "基础实践课", "乡村实践课", "专业实践课", "拓展实践课",
+        "专业方向课", "专业核心课", "学科基础课组",
+        // 旧版培养方案的类别，保留兼容
+        "通识必修课", "实践教学环节", "艺术审美类", "耕读教育类", "四史教育类", "体育健康类"
     )
     val hideHistoricalCompletedCategories = setOf(
         "学科基础课组", "通识必修课", "实践教学环节", "专业核心课"
@@ -590,12 +586,13 @@ private fun TrainingPlanCategoryTag(code: String, accent: Color) {
 
 private fun trainingPlanCategoryCodes(category: String): List<String> = when (category) {
     "专业方向课" -> listOf("XF")
+    "学科交叉课" -> listOf("XK")
     "艺术审美类" -> listOf("XY")
     "耕读教育类" -> listOf("XR", "XG")
     "四史教育类" -> listOf("XD")
     "体育健康类" -> listOf("XT")
-    "实践教学环节" -> listOf("BS")
-    "通识必修课", "学科基础课组", "专业核心课" -> listOf("BK")
+    "实践教学环节", "基础实践课", "乡村实践课", "专业实践课", "拓展实践课" -> listOf("BS")
+    "通识必修课", "学科基础课组", "专业核心课", "公共基础" -> listOf("BK")
     else -> emptyList()
 }
 
@@ -627,6 +624,17 @@ private fun trainingPlanSubjectStatusColor(subject: RemoteTrainingPlanSubject, i
 private fun hasVisibleTrainingPlanCredit(subject: RemoteTrainingPlanSubject): Boolean {
     val credit = subject.credit.toDoubleOrNull() ?: return true
     return credit > 0.0
+}
+
+/**
+ * 教务系统的培养方案会带回一批学分全为 0 的要求项（要求 / 已修 / 正修 / 未修 都是 0.0），
+ * 它们只是占位卡片，没有实际课程内容。这里过滤掉，只要任一项学分非 0，
+ * 或者该分组下确实挂着有学分的课程，才继续展示。
+ */
+private fun RemoteTrainingPlanItem.hasTrainingPlanContent(): Boolean {
+    val credits = listOf(requiredCredits, completedCredits, currentCredits, remainingCredits)
+    if (credits.any { (it.toDoubleOrNull() ?: 0.0) > 0.0 }) return true
+    return subjects.any { (it.credit.toDoubleOrNull() ?: 0.0) > 0.0 }
 }
 
 private fun sortTrainingPlanSubjects(
@@ -779,17 +787,28 @@ private fun TrainingPlanSpinner() {
     )
 }
 
+/**
+ * 每个要求类别固定一种颜色，色相尽量拉开，避免相邻卡片看起来像同一类。
+ * 深色模式下整体提亮，保证在深色玻璃背景上仍然可读。
+ */
 private fun trainingPlanCategoryColor(category: String, dark: Boolean): Color {
     val light = when (category) {
-        "专业方向课" -> Color(0xFF0D8E7F)
-        "专业核心课" -> Color(0xFF2F7FD6)
-        "学科基础课组" -> Color(0xFF7A5AF8)
-        "实践教学环节" -> Color(0xFFE07A1F)
-        "通识必修课" -> Color(0xFFD94874)
-        "耕读教育类" -> Color(0xFF16A34A)
-        "四史教育类" -> Color(0xFF8B5CF6)
-        "体育健康类" -> Color(0xFF0EA5A4)
-        "艺术审美类" -> Color(0xFFD946EF)
+        "学科交叉课" -> Color(0xFF15803D) // 绿
+        "公共基础" -> Color(0xFF2563EB) // 蓝
+        "基础实践课" -> Color(0xFFEA580C) // 橙
+        "乡村实践课" -> Color(0xFFA16207) // 土黄
+        "专业实践课" -> Color(0xFFB91C1C) // 红
+        "拓展实践课" -> Color(0xFF7C3AED) // 紫
+        "专业方向课" -> Color(0xFF0891B2) // 青
+        "专业核心课" -> Color(0xFF4F46E5) // 靛蓝
+        "学科基础课组" -> Color(0xFFDB2777) // 粉
+        // 旧版培养方案的类别，保留兼容
+        "通识必修课" -> Color(0xFFE11D48) // 玫红
+        "实践教学环节" -> Color(0xFFF97316) // 亮橙
+        "艺术审美类" -> Color(0xFFD946EF) // 品红
+        "耕读教育类" -> Color(0xFF65A30D) // 黄绿
+        "体育健康类" -> Color(0xFF0D9488) // 青绿
+        "四史教育类" -> Color(0xFF78350F) // 棕
         else -> Color(0xFF5C82C8)
     }
     return if (dark) light.copy(red = (light.red + 0.12f).coerceAtMost(1f), green = (light.green + 0.12f).coerceAtMost(1f), blue = (light.blue + 0.12f).coerceAtMost(1f)) else light

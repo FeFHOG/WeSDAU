@@ -283,6 +283,8 @@ internal fun createCampusRadialSwitcherView(
 internal enum class CampusRadialQuickAction {
     TRAINING_PLAN,
     GRADE_EXAM,
+    LIBRARY_RESERVATION,
+    SMART_LOCK,
     DORM_ELECTRICITY
 }
 
@@ -483,14 +485,18 @@ internal class CampusRadialSwitcherView(
                         listOf(
                             CampusRadialQuickAction.TRAINING_PLAN,
                             CampusRadialQuickAction.GRADE_EXAM,
-                            CampusRadialQuickAction.DORM_ELECTRICITY
+                            CampusRadialQuickAction.LIBRARY_RESERVATION,
+                            CampusRadialQuickAction.SMART_LOCK
                         )
                     }
                     val radialOffsetsDp = remember {
+                        // 四个 50dp 气泡按 90°/60°/30°/0° 排布在半径 112dp 的弧上，
+                        // 相邻中心距约 58dp，气泡之间留出 8dp 空隙。
                         listOf(
-                            Offset(0f, -92f),
-                            Offset(64f, -64f),
-                            Offset(92f, 0f)
+                            Offset(0f, -112f),
+                            Offset(56f, -97f),
+                            Offset(97f, -56f),
+                            Offset(112f, 0f)
                         )
                     }
                     val fullTargetCenters = targetActions.mapIndexed { slot, _ ->
@@ -719,6 +725,8 @@ internal class CampusRadialSwitcherView(
                                 iconRes = when (action) {
                                     CampusRadialQuickAction.TRAINING_PLAN -> R.drawable.ic_training_plan
                                     CampusRadialQuickAction.GRADE_EXAM -> R.drawable.ic_radial_score_query
+                                    CampusRadialQuickAction.LIBRARY_RESERVATION -> R.drawable.ic_radial_library
+                                    CampusRadialQuickAction.SMART_LOCK -> R.drawable.ic_radial_smart_lock
                                     CampusRadialQuickAction.DORM_ELECTRICITY -> R.drawable.ic_radial_dorm_electricity
                                 },
                                 backdrop = backdrop,

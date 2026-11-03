@@ -47,6 +47,11 @@ internal class LiquidConfirmDialogView(
     showCancel: Boolean = true,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
+    /**
+     * Optional custom behaviour for the quiet (grey) action. When null the grey action
+     * keeps calling [onDismiss]; the scrim/outside tap always calls [onDismiss].
+     */
+    cancelAction: (() -> Unit)? = null,
     showFallbackBackground: Boolean = true
 ) : FrameLayout(context) {
     init {
@@ -63,6 +68,7 @@ internal class LiquidConfirmDialogView(
                     showCancel = showCancel,
                     onDismiss = onDismiss,
                     onConfirm = onConfirm,
+                    cancelAction = cancelAction,
                     showFallbackBackground = showFallbackBackground
                 )
             },
@@ -85,6 +91,7 @@ private fun LiquidConfirmDialog(
     showCancel: Boolean,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
+    cancelAction: (() -> Unit)?,
     showFallbackBackground: Boolean
 ) {
     val themeColors = CampusComposeTheme.colors
@@ -172,7 +179,7 @@ private fun LiquidConfirmDialog(
                         label = cancelLabel,
                         foreground = contentColor,
                         enabled = true,
-                        onClick = onDismiss,
+                        onClick = cancelAction ?: onDismiss,
                         modifier = Modifier.weight(1f),
                         height = 52.dp
                     )

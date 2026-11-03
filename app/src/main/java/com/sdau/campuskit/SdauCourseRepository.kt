@@ -3,6 +3,8 @@ package com.sdau.campuskit
 import android.util.JsonReader
 import android.util.JsonToken
 import org.jsoup.Jsoup
+import org.jsoup.nodes.Document
+import org.jsoup.select.Elements
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -437,7 +439,7 @@ class SdauCourseRepository {
         if (isLoginPage(body)) {
             throw IllegalStateException("登录状态已失效，请重新登录")
         }
-        return parseTrainingPlan(body)
+        return parseTrainingPlan(body, account)
     }
 
     fun queryGradeExams(account: String, password: String): List<RemoteGradeExam> {
@@ -930,14 +932,96 @@ class SdauCourseRepository {
         }
     }
 
-    private fun parseTrainingPlan(body: String): RemoteTrainingPlanResult {
+    /**
+     * 2026 级起教务系统换成新版页面（上方类别汇总表 + 下方按类别分块的课程），
+     * 2026 级之前仍使用旧的类别/课程混排页面，两套解析分别对应，互不影响。
+     */
+    private fun usesBlockTrainingPlanLayout(account: String): Boolean {
+        val enrollmentYear = account.trim().take(4).toIntOrNull() ?: return false
+        return enrollmentYear >= NEW_TRAINING_PLAN_FIRST_YEAR
+    }
+
+    private fun parseTrainingPlan(body: String, account: String): RemoteTrainingPlanResult {
+        val document = Jsoup.parse(body)
+        val summaryRows = document.select(".total-list .list-tr")
+        val courseBlocks = document.select(".sub-table")
+        val useBlockLayout = usesBlockTrainingPlanLayout(account) &&
+            courseBlocks.size > 1 && summaryRows.isNotEmpty()
+        val result = if (useBlockLayout) {
+            parseTrainingPlanBlocks(summaryRows, courseBlocks)
+        } else {
+            parseTrainingPlanRows(document)
+        }
+        if (result.items.isEmpty()) {
+            throw IllegalStateException("未能解析培养方案，教务系统页面格式可能已变化")
+        }
+        return result
+    }
+
+    /**
+     * 新版培养方案：上方 .total-list 是类别汇总表（类别 / 要求 / 已修 / 正修 / 还需），
+     * 课程按类别分块放在下面的 .sub-table 里，分块顺序与类别顺序一致。
+     * 直接按分块归属课程，不再依赖"当前类别行"或 BK 推断。
+     */
+    private fun parseTrainingPlanBlocks(
+        summaryRows: Elements,
+        courseBlocks: Elements
+    ): RemoteTrainingPlanResult {
+        var summary: RemoteTrainingPlanSummary? = null
+        val categories = mutableListOf<MutableTrainingPlanItem>()
+        summaryRows.forEach { row ->
+            val cells = row.select(".list-td .list-td-cell").map { cleanTrainingPlanText(it.text()) }
+            if (cells.size < 2) return@forEach
+            if (row.hasClass("total-tr") || cells.first().trim() == "合计") {
+                summary = RemoteTrainingPlanSummary(
+                    requiredCredits = cells.getOrElse(1) { "0" },
+                    completedCredits = cells.getOrElse(2) { "0" },
+                    currentCredits = cells.getOrElse(3) { "0" },
+                    remainingCredits = cells.getOrElse(4) { "0" }
+                )
+                return@forEach
+            }
+            val category = canonicalTrainingPlanCategory(cells.first())
+            if (category.isBlank() || category == "其它") return@forEach
+            categories += MutableTrainingPlanItem(
+                category = category,
+                requiredCredits = cells.getOrElse(1) { "0" },
+                completedCredits = cells.getOrElse(2) { "0" },
+                currentCredits = cells.getOrElse(3) { "0" },
+                remainingCredits = cells.getOrElse(4) { "0" }
+            )
+        }
+
+        // 空分块对应没有开设课程的类别，顺序保持不变，所以直接用下标配对。
+        courseBlocks.forEachIndexed { index, block ->
+            val item = categories.getOrNull(index) ?: return@forEachIndexed
+            block.select(".list-tr").forEach { row ->
+                val cells = row.select(".list-td .list-td-cell").map { cleanTrainingPlanText(it.text()) }
+                if (cells.size < 8) return@forEach
+                val subject = RemoteTrainingPlanSubject(
+                    term = cells[0],
+                    courseCode = cells[1],
+                    courseName = cells[2],
+                    credit = cells[3].filter { it.isDigit() || it == '.' }.ifEmpty { "-" },
+                    courseType = cells[4],
+                    categoryCode = cells[5].trim().uppercase(Locale.ROOT),
+                    status = cells[6],
+                    score = cells[7]
+                )
+                if (subject !in item.subjects) item.subjects += subject
+            }
+        }
+        return buildTrainingPlanResult(categories, summary)
+    }
+
+    /** 旧版培养方案：类别行与课程行混排，用 .jClass-item 作为类别边界。 */
+    private fun parseTrainingPlanRows(document: Document): RemoteTrainingPlanResult {
         val parsedItems = mutableListOf<MutableTrainingPlanItem>()
         val categoryLookup = linkedMapOf<String, MutableTrainingPlanItem>()
         val unresolvedBkSubjects = mutableListOf<RemoteTrainingPlanSubject>()
         var summary: RemoteTrainingPlanSummary? = null
         var currentCategory: String? = null
 
-        val document = Jsoup.parse(body)
         document.select(".list-tr").forEach { row ->
             val cells = row.select(".list-td .list-td-cell")
                 .map { cleanTrainingPlanText(it.text()) }
@@ -958,16 +1042,37 @@ class SdauCourseRepository {
                 cleanTrainingPlanText(row.selectFirst(".jClass-item")?.text().orEmpty())
             )
             if (category.isNotBlank() && !isTrainingPlanTerm(category)) {
+                // The portal repeats a category row for some plans (and several raw
+                // labels collapse into one canonical name). Keep a single entry per
+                // category so the page never renders two cards with the same key, but
+                // fold the credit numbers of the repeated row into the first one, since
+                // some plans only fill them on the second row.
+                currentCategory = category
+                val required = cells.getOrElse(1) { "0" }
+                val completed = cells.getOrElse(2) { "0" }
+                val current = cells.getOrElse(3) { "0" }
+                val remaining = cells.getOrElse(4) { "0" }
+                val existing = categoryLookup[category]
+                if (existing != null) {
+                    existing.requiredCredits =
+                        preferTrainingPlanCredit(existing.requiredCredits, required)
+                    existing.completedCredits =
+                        preferTrainingPlanCredit(existing.completedCredits, completed)
+                    existing.currentCredits =
+                        preferTrainingPlanCredit(existing.currentCredits, current)
+                    existing.remainingCredits =
+                        preferTrainingPlanCredit(existing.remainingCredits, remaining)
+                    return@forEach
+                }
                 val item = MutableTrainingPlanItem(
                     category = category,
-                    requiredCredits = cells.getOrElse(1) { "0" },
-                    completedCredits = cells.getOrElse(2) { "0" },
-                    currentCredits = cells.getOrElse(3) { "0" },
-                    remainingCredits = cells.getOrElse(4) { "0" }
+                    requiredCredits = required,
+                    completedCredits = completed,
+                    currentCredits = current,
+                    remainingCredits = remaining
                 )
                 parsedItems += item
                 categoryLookup[category] = item
-                currentCategory = category
                 return@forEach
             }
 
@@ -997,9 +1102,19 @@ class SdauCourseRepository {
                         }
                     }
                     inferredCategory != null -> {
-                        categoryLookup[inferredCategory]?.subjects?.let { subjects ->
-                            if (subject !in subjects) subjects += subject
+                        // 页面上没有该类别行时（例如"学科交叉课"只带 XK 代码的课程），
+                        // 仍然把课程挂到对应类别下，学分稍后由课程明细回推。
+                        val target = categoryLookup[inferredCategory] ?: MutableTrainingPlanItem(
+                            category = inferredCategory,
+                            requiredCredits = "0",
+                            completedCredits = "0",
+                            currentCredits = "0",
+                            remainingCredits = "0"
+                        ).also { created ->
+                            parsedItems += created
+                            categoryLookup[inferredCategory] = created
                         }
+                        if (subject !in target.subjects) target.subjects += subject
                     }
                     categoryCode == "BK" -> {
                         if (subject !in unresolvedBkSubjects) unresolvedBkSubjects += subject
@@ -1013,18 +1128,36 @@ class SdauCourseRepository {
             }
         }
 
-        if (parsedItems.isEmpty()) {
-            throw IllegalStateException("未能解析培养方案，教务系统页面格式可能已变化")
-        }
         assignUnresolvedBkTrainingPlanSubjects(categoryLookup, unresolvedBkSubjects)
+        // 旧版方案保持原来的类别显示顺序，与新版页面顺序互不影响。
+        parsedItems.sortBy { item ->
+            val index = LEGACY_TRAINING_PLAN_ORDER.indexOf(item.category)
+            if (index >= 0) index else Int.MAX_VALUE
+        }
+        return buildTrainingPlanResult(parsedItems, summary)
+    }
+
+    /** 统一整理学分：类别行缺数字时按课程明细回推，再生成不可变结果。 */
+    private fun buildTrainingPlanResult(
+        parsedItems: List<MutableTrainingPlanItem>,
+        summary: RemoteTrainingPlanSummary?
+    ): RemoteTrainingPlanResult {
         val immutableItems = parsedItems.map { item ->
-            RemoteTrainingPlanItem(
-                category = item.category,
+            val subjects = item.subjects.toList()
+            val credits = resolveTrainingPlanCategoryCredits(
                 requiredCredits = item.requiredCredits,
                 completedCredits = item.completedCredits,
                 currentCredits = item.currentCredits,
                 remainingCredits = item.remainingCredits,
-                subjects = item.subjects.toList()
+                subjects = subjects
+            )
+            RemoteTrainingPlanItem(
+                category = item.category,
+                requiredCredits = credits.requiredCredits,
+                completedCredits = credits.completedCredits,
+                currentCredits = credits.currentCredits,
+                remainingCredits = credits.remainingCredits,
+                subjects = subjects
             )
         }
         val resolvedSummary = summary ?: RemoteTrainingPlanSummary(
@@ -1156,8 +1289,55 @@ class SdauCourseRepository {
     private fun hasPublishedTrainingPlanScore(score: String): Boolean =
         score.toDoubleOrNull() != null || score in setOf("优秀", "良好", "中等", "及格", "合格", "通过")
 
+    /** 重复类别行里，只有真正带学分的那一侧才算数，避免空行把已有数字冲掉。 */
+    private fun preferTrainingPlanCredit(current: String, incoming: String): String {
+        val currentUnits = current.toDoubleOrNull() ?: 0.0
+        val incomingUnits = incoming.toDoubleOrNull() ?: 0.0
+        return if (currentUnits <= 0.0 && incomingUnits > 0.0) incoming else current
+    }
+
+    /**
+     * 有些要求项（例如"艺术审美类"）在类别行里没有学分数字，解析结果全是 0，
+     * 卡片会显示 0.0 而点开又能看到课程。全 0 时按课程明细回推，
+     * 让卡片上的要求 / 已修 / 正修 / 未修与展开后的课程一致。
+     */
+    private fun resolveTrainingPlanCategoryCredits(
+        requiredCredits: String,
+        completedCredits: String,
+        currentCredits: String,
+        remainingCredits: String,
+        subjects: List<RemoteTrainingPlanSubject>
+    ): TrainingPlanCredits {
+        val parsed = TrainingPlanCredits(
+            requiredCredits = requiredCredits,
+            completedCredits = completedCredits,
+            currentCredits = currentCredits,
+            remainingCredits = remainingCredits
+        )
+        val hasNumbers = listOf(requiredCredits, completedCredits, currentCredits, remainingCredits)
+            .any { (it.toDoubleOrNull() ?: 0.0) > 0.0 }
+        if (hasNumbers || subjects.isEmpty()) return parsed
+
+        fun sumUnits(bucket: TrainingPlanSubjectBucket): Double = subjects
+            .filter { trainingPlanSubjectBucket(it) == bucket }
+            .sumOf { it.credit.toDoubleOrNull() ?: 0.0 }
+
+        val completed = sumUnits(TrainingPlanSubjectBucket.COMPLETED)
+        val current = sumUnits(TrainingPlanSubjectBucket.CURRENT)
+        val remaining = sumUnits(TrainingPlanSubjectBucket.UNCOMPLETED)
+        val required = completed + current + remaining
+        if (required <= 0.0) return parsed
+        return TrainingPlanCredits(
+            requiredCredits = formatTrainingPlanCredit(required),
+            completedCredits = formatTrainingPlanCredit(completed),
+            currentCredits = formatTrainingPlanCredit(current),
+            remainingCredits = formatTrainingPlanCredit(remaining)
+        )
+    }
+
     private fun trainingPlanCategoryForCode(code: String): String? = when (code) {
         "XF" -> "专业方向课"
+        "XK" -> "学科交叉课"
         "BS" -> "实践教学环节"
         "XY" -> "艺术审美类"
         "XZ", "XR", "XG" -> "耕读教育类"
@@ -1179,6 +1359,8 @@ class SdauCourseRepository {
                 normalizedType.contains("必修") -> "通识必修课"
             normalizedType.contains("实践教学") -> "实践教学环节"
             normalizedType.contains("专业方向") -> "专业方向课"
+            normalizedType.contains("学科交叉") || normalizedType.contains("交叉学科") ->
+                "学科交叉课"
             normalizedType.contains("专业") &&
                 (normalizedType.contains("核心") || normalizedType.contains("必修")) -> "专业核心课"
             normalizedType.contains("艺术审美") -> "艺术审美类"
@@ -1595,17 +1777,39 @@ class SdauCourseRepository {
 
     private data class MutableTrainingPlanItem(
         val category: String,
+        var requiredCredits: String,
+        var completedCredits: String,
+        var currentCredits: String,
+        var remainingCredits: String,
+        val subjects: MutableList<RemoteTrainingPlanSubject> = mutableListOf()
+    )
+
+    private data class TrainingPlanCredits(
         val requiredCredits: String,
         val completedCredits: String,
         val currentCredits: String,
-        val remainingCredits: String,
-        val subjects: MutableList<RemoteTrainingPlanSubject> = mutableListOf()
+        val remainingCredits: String
     )
 
     private enum class TrainingPlanSubjectBucket { COMPLETED, CURRENT, UNCOMPLETED }
 
     companion object {
         private val BK_TRAINING_PLAN_CATEGORIES = setOf("学科基础课组", "通识必修课", "专业核心课")
+        /** 从这一级开始使用新版培养方案页面（类别汇总表 + 按类别分块的课程）。 */
+        private const val NEW_TRAINING_PLAN_FIRST_YEAR = 2026
+        /** 旧版培养方案的类别展示顺序。 */
+        private val LEGACY_TRAINING_PLAN_ORDER = listOf(
+            "学科基础课组",
+            "通识必修课",
+            "实践教学环节",
+            "专业核心课",
+            "专业方向课",
+            "学科交叉课",
+            "艺术审美类",
+            "耕读教育类",
+            "体育健康类",
+            "四史教育类"
+        )
         private val COOKIE_HANDLER_LOCK = Any()
         private const val REQUEST_ATTEMPTS = 3
         private val RETRYABLE_HTTP_STATUSES = setOf(408, 425, 429)
