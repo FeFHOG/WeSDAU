@@ -118,8 +118,8 @@ WeSDAU 课程表是一款面向山东农业大学学生的 Android 校园工具�
 
 | 项目 | 当前值 |
 | --- | --- |
-| 当前版本 | `0.4.4` |
-| Version Code | `19` |
+| 当前版本 | `0.4.6` |
+| Version Code | `21` |
 | 最低系统 | Android 8.0（API 26） |
 | 开发语言 | Kotlin |
 | UI 技术 | Jetpack Compose / Canvas |
@@ -140,7 +140,7 @@ WeSDAU 课程表是一款面向山东农业大学学生的 Android 校园工具�
 Release APK 输出到：
 
 ```text
-app/build/outputs/apk/release/WeSDAU_V0.3.8 Beta.apk
+app/build/outputs/apk/release/WeSDAU_V0.4.6.apk
 ```
 
 </details>
