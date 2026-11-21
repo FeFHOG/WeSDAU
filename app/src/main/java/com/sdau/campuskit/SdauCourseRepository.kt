@@ -22,6 +22,7 @@ import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
 import java.security.DigestInputStream
 import java.security.MessageDigest
+import java.time.LocalDate
 import java.util.Base64
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -39,6 +40,15 @@ data class RemoteCourse(
 
 class CourseScheduleNotPublishedException :
     IllegalStateException("课表暂未公布，不能查看课表！")
+
+/**
+ * 教务系统对弱密码/默认密码账号会先返回“修改密码”页面，此时登录请求虽然成功，
+ * 但会话仍被限制在修改密码流程中，其它接口只会继续返回该页面。
+ * 这不是课程数据格式问题，必须让用户先在网页端修改密码，否则无法继续查询。
+ */
+class PasswordChangeRequiredException : IllegalStateException(
+    "教务系统要求先修改密码（密码过于简单或已过期）：请打开 https://jw.sdau.edu.cn 登录并按提示修改密码，然后使用新密码重新登录"
+)
 
 data class RemotePublicCourse(
     val college: String,
@@ -209,7 +219,7 @@ data class RemoteTrainingPlanResult(
 )
 
 private data class RemoteMeeting(val day: Int, val startSlot: Int, val slotCount: Int, val weeks: String)
-private data class PersonalMeeting(val name: String, val code: String, val day: Int, val startSlot: Int, val slotCount: Int, val weeks: String, val room: String)
+private data class PersonalMeeting(val name: String, val code: String, val day: Int, val startSlot: Int, val slotCount: Int, val weeks: String, val room: String, val teacher: String = "")
 private data class EmptyRoomBootstrap(
     val term: String,
     val token: String,
@@ -217,6 +227,8 @@ private data class EmptyRoomBootstrap(
     val campusCodes: Map<String, String>
 )
 private data class EmptyRoomSectionPlan(val selectCode: String, val targetToken: String)
+private data class LoginNoticeConfirmRequest(val path: String, val method: String)
+private data class LoginNoticeAckResult(val body: String, val acknowledgedCount: Int)
 
 class SdauCourseRepository {
     private val cookies = CookieManager(null, CookiePolicy.ACCEPT_ALL)
@@ -239,10 +251,22 @@ class SdauCourseRepository {
         login(account, password)
         val path = "/xkgl/loadXsxkjgList?lx=xkrz&type=list&pageNum=1&pageSize=200&xnxqid=" +
             URLEncoder.encode(term, "UTF-8")
-        val selected = try {
-            parseCourses(requestStage("读取已选课程") { request(path, "GET", null) })
-        } catch (error: Exception) {
-            throw IllegalStateException("已选课结果解析失败：${error.message ?: "返回数据格式异常"}", error)
+        val selectedBody = requestStage("读取已选课程") { request(path, "GET", null) }
+        // 弱密码账号的会话会被学校强制限制在“修改密码”页面，此时接口返回的是
+        // 网页而不是 JSON。先给出可操作的提示，避免把网页内容当成 JSON 解析。
+        if (isPasswordChangePage(selectedBody)) throw PasswordChangeRequiredException()
+        if (isLoginNoticePage(selectedBody)) throw IllegalStateException("教务系统弹出全屏通知公告，请重新登录后再试")
+        if (isLoginPage(selectedBody)) throw IllegalStateException("登录状态已失效，请重新登录")
+        val selected = if (isFeatureNotOpenPage(selectedBody)) {
+            // 非选课期间教务系统会关闭“选课管理/已选课结果”入口并返回 no-open 页面，
+            // 直接降级使用下方“个人课表”页面解析完整课表。
+            emptyList()
+        } else {
+            try {
+                parseCourses(selectedBody)
+            } catch (error: Exception) {
+                throw IllegalStateException("已选课结果解析失败：${error.message ?: "返回数据格式异常"}", error)
+            }
         }
         val bootstrapPath = "/xskb/xskb_list.do?viweType=0&xnxq01id=" +
             URLEncoder.encode(term, "UTF-8")
@@ -272,7 +296,23 @@ class SdauCourseRepository {
         }
         ensurePersonalTimetableAvailable(timetableHtml)
         val personal = parsePersonalTimetable(timetableHtml)
-        if (selected.isNotEmpty() && personal.isEmpty()) {
+        if (selected.isEmpty()) {
+            // 新生预置课程等账号可能没有“已选课”记录，但个人课表仍然有课。
+            // 这时直接用课表页兜底，避免登录后得到空课表。
+            return personal.map { meeting ->
+                RemoteCourse(
+                    meeting.day,
+                    meeting.startSlot,
+                    meeting.slotCount,
+                    meeting.name,
+                    meeting.room,
+                    meeting.teacher,
+                    meeting.weeks,
+                    meeting.code
+                )
+            }.distinct()
+        }
+        if (personal.isEmpty()) {
             throw CourseScheduleNotPublishedException()
         }
         return selected.map { course ->
@@ -417,19 +457,40 @@ class SdauCourseRepository {
     fun queryExams(account: String, password: String, term: String): List<RemoteExam> {
         login(account, password)
 
-        // 正常考试安排接口先接入请求链路。当前尚无可验证样本，保留原始响应但暂不参与展示解析。
-        val scheduledPath = "/xsks/xsksap_list?pageNum=1&pageSize=20&xnxqid=" +
-            URLEncoder.encode(term, "UTF-8") + "&xqlb="
-        runCatching {
-            requestStage("读取考试安排") { request(scheduledPath, "GET", null) }
+        val encodedTerm = URLEncoder.encode(term, "UTF-8")
+        val scheduledPath = "/xsks/xsksap_list?pageNum=1&pageSize=30&xnxqid=$encodedTerm&xqlb="
+        val earlyPath = "/xsks/xsstk_list?pageNum=1&pageSize=20&xnxqid=$encodedTerm&kslb="
+
+        val scheduledResult = fetchExamSource("读取考试安排", scheduledPath) { body ->
+            parseScheduledExams(body, term)
+        }
+        val earlyResult = fetchExamSource("读取提前考试安排", earlyPath) { body ->
+            parseEarlyExams(body)
         }
 
-        val earlyPath = "/xsks/xsstk_list?pageNum=1&pageSize=20&xnxqid=" +
-            URLEncoder.encode(term, "UTF-8") + "&kslb="
-        val earlyBody = requestStage("读取提前考试安排") {
-            request(earlyPath, "GET", null)
+        val scheduledFailure = scheduledResult.exceptionOrNull()
+        val earlyFailure = earlyResult.exceptionOrNull()
+        if (scheduledFailure != null && earlyFailure != null) {
+            throw scheduledFailure
         }
-        return parseEarlyExams(earlyBody)
+        return (scheduledResult.getOrDefault(emptyList()) + earlyResult.getOrDefault(emptyList())).distinct()
+    }
+
+    private inline fun fetchExamSource(
+        stage: String,
+        path: String,
+        parser: (String) -> List<RemoteExam>
+    ): Result<List<RemoteExam>> {
+        val body = try {
+            requestStage(stage) { request(path, "GET", null) }
+        } catch (error: Exception) {
+            return Result.failure(error)
+        }
+        if (isPasswordChangePage(body)) throw PasswordChangeRequiredException()
+        if (isLoginNoticePage(body)) throw IllegalStateException("教务系统弹出全屏通知公告，请重新登录后再试")
+        if (isLoginPage(body)) throw IllegalStateException("登录状态已失效，请重新登录")
+        if (isFeatureNotOpenPage(body)) return Result.success(emptyList())
+        return runCatching { parser(body) }
     }
 
     fun queryTrainingPlan(account: String, password: String): RemoteTrainingPlanResult {
@@ -588,19 +649,19 @@ class SdauCourseRepository {
 
     private fun login(account: String, password: String) {
         cookies.cookieStore.removeAll()
-        val loginPage = requestStage("读取登录页") { request("/", "GET", null) }
-        val scode = capture(loginPage, "var\\s+scode\\s*=\\s*['\"](.*?)['\"]")
-        val sxh = capture(loginPage, "var\\s+sxh\\s*=\\s*['\"](.*?)['\"]")
-        if (scode.isEmpty() || sxh.isEmpty()) throw IllegalStateException("无法提取登录动态参数")
-
-        val form = linkedMapOf(
-            "loginMethod" to "LoginToXk",
-            "userlanguage" to "0",
-            "userAccount" to account,
-            "userPassword" to "",
-            "encoded" to buildCredential(account, password, scode, sxh)
-        )
-        val loginResponse = requestStage("提交登录") { request("/xk/LoginToXk", "POST", form) }
+        var loginResponse = submitLoginForm(account, password)
+        val firstAck = acknowledgeLoginNoticesIfNeeded(loginResponse)
+        loginResponse = firstAck.body
+        if (firstAck.acknowledgedCount > 0 && isLoginPage(loginResponse)) {
+            loginResponse = submitLoginForm(account, password, existingLoginPage = loginResponse)
+            loginResponse = acknowledgeLoginNoticesIfNeeded(loginResponse).body
+        }
+        if (isLoginNoticePage(loginResponse)) {
+            throw IllegalStateException("教务系统当前弹出全屏通知公告且自动确认未通过：请先打开 https://jw.sdau.edu.cn 登录并点击“我已知悉”后再试")
+        }
+        // 弱密码/默认密码账号会先被带到“修改密码”页，而不是登录失败页。
+        // 此时其它接口仍会返回该页面，必须明确提示用户先修改密码。
+        if (isPasswordChangePage(loginResponse)) throw PasswordChangeRequiredException()
         val loginMessage = capture(
             loginResponse,
             "id\\s*=\\s*['\"]showMsg['\"][^>]*>(.*?)</[^>]+>"
@@ -611,6 +672,65 @@ class SdauCourseRepository {
         if (isLoginPage(loginResponse)) {
             throw IllegalArgumentException("学号或密码错误，或教务系统未建立登录会话")
         }
+    }
+
+    private fun submitLoginForm(account: String, password: String, existingLoginPage: String? = null): String {
+        var loginPage = existingLoginPage
+        var scode = loginPage?.let { capture(it, "var\\s+scode\\s*=\\s*['\"](.*?)['\"]") }.orEmpty()
+        var sxh = loginPage?.let { capture(it, "var\\s+sxh\\s*=\\s*['\"](.*?)['\"]") }.orEmpty()
+        if (scode.isEmpty() || sxh.isEmpty()) {
+            loginPage = requestStage("读取登录页") { request("/", "GET", null) }
+            scode = capture(loginPage, "var\\s+scode\\s*=\\s*['\"](.*?)['\"]")
+            sxh = capture(loginPage, "var\\s+sxh\\s*=\\s*['\"](.*?)['\"]")
+        }
+        if (scode.isEmpty() || sxh.isEmpty()) throw IllegalStateException("无法提取登录动态参数")
+
+        val form = linkedMapOf(
+            "loginMethod" to "LoginToXk",
+            "userlanguage" to "0",
+            "userAccount" to account,
+            "userPassword" to "",
+            "encoded" to buildCredential(account, password, scode, sxh)
+        )
+        return requestStage("提交登录") { request("/xk/LoginToXk", "POST", form) }
+    }
+
+    /**
+     * 教务系统在发布全屏通知公告时，登录后会返回 `/framework/main_index_tzgg_new.htmlx`，
+     * 必须通过 `readNod` 提交已读确认并跟随返回的跳转地址才能继续进入系统。
+     */
+    private fun acknowledgeLoginNoticesIfNeeded(initialBody: String): LoginNoticeAckResult {
+        var currentBody = initialBody
+        val seenPaths = linkedSetOf<String>()
+        repeat(MAX_LOGIN_NOTICE_ACKS) {
+            val confirm = extractLoginNoticeConfirmRequest(currentBody) ?: return LoginNoticeAckResult(
+                body = currentBody,
+                acknowledgedCount = seenPaths.size
+            )
+            if (!seenPaths.add(confirm.path)) {
+                return LoginNoticeAckResult(body = currentBody, acknowledgedCount = seenPaths.size)
+            }
+            val ackBody = requestStage("确认教务公告") {
+                request(
+                    path = confirm.path,
+                    method = confirm.method,
+                    form = if (confirm.method == "POST") emptyMap() else null,
+                    referer = "$BASE_URL$LOGIN_NOTICE_PAGE_PATH",
+                    extraHeaders = mapOf("X-Requested-With" to "XMLHttpRequest")
+                )
+            }
+            val nextPath = resolveSameOriginPath(ackBody, LOGIN_NOTICE_PAGE_PATH)
+                ?: "/framework/xsMainV_new.htmlx?t1=1"
+            currentBody = requestStage("进入教务系统") {
+                request(
+                    path = nextPath,
+                    method = "GET",
+                    form = null,
+                    referer = "$BASE_URL$LOGIN_NOTICE_PAGE_PATH"
+                )
+            }
+        }
+        return LoginNoticeAckResult(body = currentBody, acknowledgedCount = seenPaths.size)
     }
 
     private fun parseScoreRecords(listBody: String, term: String): List<RemoteScore> {
@@ -658,14 +778,47 @@ class SdauCourseRepository {
         ), allTermRecords)
     }
 
-    private fun parseEarlyExams(body: String): List<RemoteExam> {
+    private fun parseExamDataRows(body: String, sourceLabel: String): JSONArray {
         val root = runCatching { JSONObject(body.trimStart('\uFEFF').trim()) }.getOrElse {
-            throw IllegalStateException("提前考试接口返回格式异常")
+            throw IllegalStateException("${sourceLabel}返回格式异常")
         }
         if (root.optInt("code", 0) != 0) {
-            throw IllegalStateException(root.optString("msg").ifBlank { "提前考试接口查询失败" })
+            throw IllegalStateException(root.optString("msg").ifBlank { "${sourceLabel}查询失败" })
         }
-        val data = root.optJSONArray("data") ?: JSONArray()
+        return root.optJSONArray("data") ?: JSONArray()
+    }
+
+    private fun parseScheduledExams(body: String, term: String): List<RemoteExam> {
+        val data = parseExamDataRows(body, "考试安排接口")
+        return buildList {
+            for (index in 0 until data.length()) {
+                val row = data.optJSONObject(index) ?: continue
+                val courseName = jsonText(row, "kskcmc", "kc_mc")
+                if (courseName.isBlank()) continue
+                val examTime = jsonText(row, "kssj")
+                val examDate = parseExamDate(examTime)
+                val examWeek = examDate?.let {
+                    AcademicTermCalendar.weekForLocalDate(term, it)?.toString()
+                }.orEmpty().ifBlank { normalizeExamNumber(jsonText(row, "kszc")) }
+                val sessionName = jsonText(row, "ksccmc")
+                val examWeekday = parseExamWeekdayFromSessionName(sessionName)
+                    .ifBlank { examDate?.dayOfWeek?.value?.toString().orEmpty() }
+                val examSessions = parseExamSessionsFromSessionName(sessionName)
+                    .ifBlank { inferExamSessionsFromClockTime(examTime) }
+                // Note: in `xsksap_list`, `ksxq` holds the campus name (e.g. "泮河校区"), not the weekday.
+                add(RemoteExam(
+                    courseName = courseName,
+                    examWeek = examWeek,
+                    examWeekday = examWeekday,
+                    examSessions = examSessions,
+                    classroom = normalizeClassroomName(jsonText(row, "js_mc")).ifBlank { "-" }
+                ))
+            }
+        }.distinct()
+    }
+
+    private fun parseEarlyExams(body: String): List<RemoteExam> {
+        val data = parseExamDataRows(body, "提前考试接口")
         return buildList {
             for (index in 0 until data.length()) {
                 val row = data.optJSONObject(index) ?: continue
@@ -680,6 +833,68 @@ class SdauCourseRepository {
                 ))
             }
         }.distinct()
+    }
+
+    private fun parseExamDate(raw: String): LocalDate? {
+        val match = Regex("(\\d{4})[-/.](\\d{1,2})[-/.](\\d{1,2})").find(raw) ?: return null
+        val year = match.groupValues[1].toIntOrNull() ?: return null
+        val month = match.groupValues[2].toIntOrNull() ?: return null
+        val day = match.groupValues[3].toIntOrNull() ?: return null
+        return runCatching { LocalDate.of(year, month, day) }.getOrNull()
+    }
+
+    private fun parseExamWeekdayFromSessionName(sessionName: String): String {
+        val token = Regex("(?:星期|周)([一二三四五六日天])")
+            .find(sessionName)
+            ?.groupValues
+            ?.getOrNull(1)
+            ?: return ""
+        return when (token) {
+            "一" -> "1"
+            "二" -> "2"
+            "三" -> "3"
+            "四" -> "4"
+            "五" -> "5"
+            "六" -> "6"
+            "日", "天" -> "7"
+            else -> ""
+        }
+    }
+
+    private fun parseExamSessionsFromSessionName(sessionName: String): String {
+        val trimmed = sessionName.trim()
+        if (trimmed.isBlank()) return ""
+        val rangeMatch = Regex("(\\d+)\\s*[-~至到]\\s*(\\d+)").find(trimmed)
+        if (rangeMatch != null) {
+            val start = rangeMatch.groupValues[1].toIntOrNull()
+            val end = rangeMatch.groupValues[2].toIntOrNull()
+            if (start != null && end != null && start in 1..12 && end in start..12) {
+                return if (start == end) start.toString() else "$start-$end"
+            }
+        }
+        val numbers = Regex("\\d+").findAll(trimmed).mapNotNull { it.value.toIntOrNull() }.toList()
+        val period = numbers.lastOrNull() ?: return ""
+        return if (period in 1..6) {
+            "${period * 2 - 1}-${period * 2}"
+        } else {
+            period.toString()
+        }
+    }
+
+    private fun inferExamSessionsFromClockTime(examTime: String): String {
+        val hour = Regex("(\\d{1,2}):\\d{2}").find(examTime)
+            ?.groupValues
+            ?.getOrNull(1)
+            ?.toIntOrNull()
+            ?: return ""
+        return when (hour) {
+            in 7..9 -> "1-2"
+            in 10..12 -> "3-4"
+            in 13..15 -> "5-6"
+            in 16..17 -> "7-8"
+            in 18..22 -> "9-10"
+            else -> ""
+        }
     }
 
     private fun normalizeExamNumber(value: String): String = value.trim().toIntOrNull()?.toString()
@@ -922,7 +1137,108 @@ class SdauCourseRepository {
             (body.contains("LoginToXk") && body.contains("userAccount"))
     }
 
+    /**
+     * 弱密码/默认密码账号登录后会被强制带到 `/grsz/grsz_xgmm_beg.do` 修改密码页。
+     * 该页面没有标准登录表单，若只用 [isLoginPage] 判断会被误认为登录成功，
+     * 后续接口继续返回同一页面，最终表现为“已选课结果解析失败：Value <!DOCTYPE…”。
+     *
+     * 不能只看页面里是否出现改密链接：主页面也可能有“修改密码”入口。
+     * 这里要求存在指向改密接口的表单，且表单内同时包含三个密码输入框。
+     */
+    private fun isPasswordChangePage(body: String): Boolean {
+        if (!body.contains("grsz_xgmm_beg.do", ignoreCase = true)) return false
+        val form = Jsoup.parse(body).selectFirst("form[action*=grsz_xgmm_beg]") ?: return false
+        fun hasField(name: String): Boolean =
+            form.selectFirst("input[name=$name], input#$name") != null
+        return hasField("oldpassword") && hasField("password1") && hasField("password2")
+    }
+
+    private fun isLoginNoticePage(body: String): Boolean {
+        if (body.isBlank()) return false
+        return body.contains("readNod", ignoreCase = true) && (
+            body.contains("mycheckok", ignoreCase = true) ||
+                body.contains("gglyYyd", ignoreCase = true)
+            )
+    }
+
+    private fun isFeatureNotOpenPage(body: String): Boolean {
+        if (body.isBlank()) return false
+        return body.contains("系统功能暂未开放") ||
+            body.contains("<title>no-open</title>", ignoreCase = true) ||
+            body.contains("no-open.png", ignoreCase = true)
+    }
+
+    private fun extractLoginNoticeConfirmRequest(body: String): LoginNoticeConfirmRequest? {
+        if (!isLoginNoticePage(body)) return null
+        val fnMatch = Regex("function\\s+readNod\\s*\\(", RegexOption.IGNORE_CASE).find(body)
+        val searchArea = if (fnMatch != null) {
+            val start = fnMatch.range.first
+            val end = body.indexOf("</script>", startIndex = start, ignoreCase = true)
+            if (end > start) body.substring(start, end) else body.substring(start)
+        } else {
+            body
+        }
+        val rawUrl = capture(searchArea, "url\\s*:\\s*['\"]([^'\"]*gglyYyd[^'\"]*)['\"]")
+            .ifBlank { capture(searchArea, "url\\s*:\\s*['\"]([^'\"]+)['\"]") }
+            .ifBlank { capture(body, "url\\s*:\\s*['\"]([^'\"]*gglyYyd[^'\"]*)['\"]") }
+        if (rawUrl.isBlank()) return null
+        val resolvedPath = resolveSameOriginPath(rawUrl, LOGIN_NOTICE_PAGE_PATH) ?: return null
+        val method = capture(searchArea, "type\\s*:\\s*['\"](GET|POST)['\"]")
+            .uppercase(Locale.ROOT)
+            .ifBlank { "POST" }
+        return LoginNoticeConfirmRequest(path = resolvedPath, method = method)
+    }
+
+    private fun resolveSameOriginPath(rawTarget: String, basePath: String): String? {
+        val trimmed = rawTarget.trim()
+        val unquoted = if (
+            trimmed.length >= 2 &&
+            ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+                (trimmed.startsWith('\'') && trimmed.endsWith('\'')))
+        ) {
+            trimmed.substring(1, trimmed.length - 1).trim()
+        } else {
+            trimmed
+        }
+        val cleaned = unquoted.replace("&amp;", "&")
+        if (
+            cleaned.isBlank() ||
+            cleaned.startsWith("<") ||
+            cleaned.equals("null", ignoreCase = true) ||
+            cleaned.equals("undefined", ignoreCase = true) ||
+            cleaned.startsWith("javascript:", ignoreCase = true) ||
+            cleaned.contains('\r') ||
+            cleaned.contains('\n')
+        ) {
+            return null
+        }
+        if (!cleaned.contains('/') && !cleaned.contains('.') && !cleaned.contains('?')) {
+            return null
+        }
+        val baseUrl = URL(BASE_URL + basePath)
+        val resolved = runCatching { URL(baseUrl, cleaned) }.getOrNull() ?: return null
+        if (!resolved.protocol.equals("http", ignoreCase = true) &&
+            !resolved.protocol.equals("https", ignoreCase = true)
+        ) {
+            return null
+        }
+        if (!resolved.host.equals(baseUrl.host, ignoreCase = true)) {
+            return null
+        }
+        return buildString {
+            append(resolved.path.ifBlank { "/" })
+            if (!resolved.query.isNullOrBlank()) {
+                append('?')
+                append(resolved.query)
+            }
+        }
+    }
+
     private fun ensurePersonalTimetableAvailable(html: String) {
+        if (isPasswordChangePage(html)) throw PasswordChangeRequiredException()
+        if (isLoginNoticePage(html)) throw IllegalStateException("教务系统弹出全屏通知公告，请重新登录后再试")
+        if (isLoginPage(html)) throw IllegalStateException("登录状态已失效，请重新登录")
+        if (isFeatureNotOpenPage(html)) throw IllegalStateException("教务系统课表查询功能暂未开放，请稍后再试")
         val timetableText = Jsoup.parse(html).text().replace(Regex("\\s+"), "")
         if (
             timetableText.contains("课表暂未公布") ||
@@ -998,13 +1314,14 @@ class SdauCourseRepository {
             block.select(".list-tr").forEach { row ->
                 val cells = row.select(".list-td .list-td-cell").map { cleanTrainingPlanText(it.text()) }
                 if (cells.size < 8) return@forEach
+                val term = cells[0].takeUnless { it == "-" || it == "--" }.orEmpty()
                 val subject = RemoteTrainingPlanSubject(
-                    term = cells[0],
+                    term = term,
                     courseCode = cells[1],
                     courseName = cells[2],
                     credit = cells[3].filter { it.isDigit() || it == '.' }.ifEmpty { "-" },
                     courseType = cells[4],
-                    categoryCode = cells[5].trim().uppercase(Locale.ROOT),
+                    categoryCode = resolveTrainingPlanCategoryCode(cells[5], cells[1]),
                     status = cells[6],
                     score = cells[7]
                 )
@@ -1076,10 +1393,17 @@ class SdauCourseRepository {
                 return@forEach
             }
 
-            if (isTrainingPlanTerm(firstCell) && cells.size >= 8) {
-                val categoryCode = cells[5].trim().uppercase(Locale.ROOT)
+            val isCourseRow = cells.size >= 8 && (
+                isTrainingPlanTerm(firstCell) ||
+                    ((firstCell.isBlank() || firstCell == "-" || firstCell == "--") &&
+                        isTrainingPlanCourseCode(cells[1]) &&
+                        cells[2].isNotBlank())
+                )
+            if (isCourseRow) {
+                val term = firstCell.takeUnless { it == "-" || it == "--" }.orEmpty()
+                val categoryCode = resolveTrainingPlanCategoryCode(cells[5], cells[1])
                 val subject = RemoteTrainingPlanSubject(
-                    term = firstCell,
+                    term = term,
                     courseCode = cells[1],
                     courseName = cells[2],
                     credit = cells[3].filter { it.isDigit() || it == '.' }.ifEmpty { "-" },
@@ -1403,6 +1727,19 @@ class SdauCourseRepository {
     private fun isTrainingPlanTerm(value: String): Boolean =
         Regex("^\\d{4}-\\d{4}-[12]$").matches(value.trim())
 
+    private fun isTrainingPlanCourseCode(value: String): Boolean =
+        Regex("^[A-Za-z0-9]{4,}$").matches(value.trim())
+
+    private fun resolveTrainingPlanCategoryCode(rawCategoryCode: String, courseCode: String): String {
+        val raw = rawCategoryCode.trim().uppercase(Locale.ROOT)
+        if (Regex("^[A-Z]{2,4}$").matches(raw)) return raw
+        val prefix = Regex("^([A-Za-z]{2,4})").find(courseCode.trim())
+            ?.groupValues
+            ?.getOrNull(1)
+            ?.uppercase(Locale.ROOT)
+        return prefix ?: raw
+    }
+
     private fun formatTrainingPlanCredit(value: Double): String {
         return if (value % 1.0 == 0.0) value.toInt().toString()
         else String.format(Locale.US, "%.1f", value)
@@ -1416,8 +1753,27 @@ class SdauCourseRepository {
     }
 
     private fun parseCourses(body: String): List<RemoteCourse> {
-        val data = JSONObject(body).optJSONArray("data")
-            ?: throw IllegalStateException("教务系统课程数据格式变化")
+        val raw = body.trimStart('\uFEFF').trim()
+        if (raw.isEmpty()) return emptyList()
+        // 登录失败、强制改密或会话过期时，教务系统会用 200 返回一个 HTML 页面。
+        // 先识别页面类型，避免把整页 HTML 交给 JSONObject 后抛出难懂的
+        // “Value <!DOCTYPE of type java.lang.String cannot be converted to JSONObject”。
+        if (isPasswordChangePage(raw)) throw PasswordChangeRequiredException()
+        if (isLoginNoticePage(raw)) throw IllegalStateException("教务系统弹出全屏通知公告，请重新登录后再试")
+        if (isLoginPage(raw)) throw IllegalStateException("登录状态已失效，请重新登录")
+        if (raw.startsWith("<")) {
+            throw IllegalStateException("教务系统返回了网页而不是课程数据，请稍后重试")
+        }
+        val root = JSONObject(raw)
+        val data = root.optJSONArray("data")
+        if (data == null) {
+            // 本学期没有选课记录时部分账号会返回 data:null，按空课表处理。
+            val message = jsonText(root, "msg", "message")
+            if (message.isNotBlank() && root.optInt("code", 0) != 0) {
+                throw IllegalStateException(message)
+            }
+            return emptyList()
+        }
         val result = mutableListOf<RemoteCourse>()
         for (index in 0 until data.length()) {
             val item = data.optJSONObject(index) ?: continue
@@ -1581,34 +1937,89 @@ class SdauCourseRepository {
         }
     }
 
+    private fun normalizePersonalTimetableRoom(rawRoom: String): String {
+        val cleaned = clean(rawRoom)
+        val trailingParen = Regex("^.+?[\\(（]([^()（）]+)[\\)）]$").find(cleaned)
+        val extracted = trailingParen?.groupValues?.getOrNull(1)?.trim().orEmpty()
+        return normalizeClassroomName(extracted.ifBlank { cleaned })
+    }
+
+    private fun normalizePersonalTimetableTeacher(rawTeacher: String): String {
+        return clean(rawTeacher)
+            .replace("未定义", "")
+            .replace(Regex("\\s*,\\s*"), ",")
+            .trim(',', ' ')
+    }
+
     private fun parsePersonalTimetable(html: String): List<PersonalMeeting> {
-        val rowRegex = Regex("<tr[^>]*>(.*?)</tr>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-        val cellRegex = Regex("<td[^>]*>(.*?)</td>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
         val detailRegex = Regex("时间\\s*:\\s*(.*?)\\s*\\[(\\d+)(?:-(\\d+))?节\\]\\s*;\\s*地点\\s*:\\s*([^;]+?)\\s*;\\s*课程编号\\s*:\\s*([A-Za-z0-9]+)", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-        val courseRegex = Regex("([^;]+?)\\s+老师\\s*:\\s*[^;]*;\\s*时间\\s*:\\s*(.*?)\\s*\\[(\\d+)(?:-(\\d+))?节\\]\\s*;\\s*地点\\s*:\\s*([^;]+?)\\s*;\\s*课程编号\\s*:\\s*([A-Za-z0-9]+)", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-        val itemRegex = Regex("<li[^>]*class=[\\\"'][^\\\"']*courselists-item[^\\\"']*[\\\"'][^>]*>(.*?)</li>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-        val titleRegex = Regex("qz-hasCourse-title[^>]*>(.*?)</div>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        val courseRegex = Regex("([^;]+?)\\s+老师\\s*:\\s*([^;]*);\\s*时间\\s*:\\s*(.*?)\\s*\\[(\\d+)(?:-(\\d+))?节\\]\\s*;\\s*地点\\s*:\\s*([^;]+?)\\s*;\\s*课程编号\\s*:\\s*([A-Za-z0-9]+)", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        val teacherRegex = Regex("(?:老师|教师)\\s*:\\s*([^;]+)", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
         val result = mutableListOf<PersonalMeeting>()
-        rowRegex.findAll(html).forEach { row ->
-            val cells = cellRegex.findAll(row.groupValues[1]).map { it.groupValues[1] }.toList()
-            for (index in 1 until minOf(cells.size, 8)) {
-                val cell = cells[index]
-                itemRegex.findAll(cell).forEach itemLoop@ { item ->
-                    val nameMatch = titleRegex.find(item.groupValues[1]) ?: return@itemLoop
-                    val name = clean(nameMatch.groupValues[1])
-                    val match = detailRegex.find(clean(item.groupValues[1])) ?: return@itemLoop
-                    val start = match.groupValues[2].toIntOrNull()?.minus(1) ?: return@itemLoop
-                    val end = (match.groupValues[3].toIntOrNull()?.minus(1) ?: start)
-                    if (start !in 0..9 || end !in start..9) return@itemLoop
-                    result += PersonalMeeting(name, match.groupValues[5].trim(), index - 1, start, end - start + 1, normalizeWeekText(match.groupValues[1]), clean(match.groupValues[4]))
+        val document = Jsoup.parse(html)
+        document.select("table").forEach { table ->
+            val remainingRowSpans = IntArray(7)
+            table.select("tr").forEach rowLoop@{ row ->
+                val tds = row.children().filter { it.tagName().equals("td", ignoreCase = true) }
+                if (tds.size < 2) return@rowLoop
+                var dayCol = 0
+                for (cell in tds.drop(1)) {
+                    while (dayCol < 7 && remainingRowSpans[dayCol] > 0) dayCol++
+                    if (dayCol >= 7) break
+                    val rowspan = cell.attr("rowspan").toIntOrNull()?.coerceAtLeast(1) ?: 1
+                    val colspan = cell.attr("colspan").toIntOrNull()?.coerceAtLeast(1) ?: 1
+                    val items = cell.select("li.courselists-item")
+                    if (items.isNotEmpty()) {
+                        items.forEach itemLoop@{ item ->
+                            val name = clean(item.selectFirst(".qz-hasCourse-title")?.text().orEmpty())
+                            if (name.isBlank()) return@itemLoop
+                            val itemText = clean(item.text())
+                            val match = detailRegex.find(itemText) ?: return@itemLoop
+                            val start = match.groupValues[2].toIntOrNull()?.minus(1) ?: return@itemLoop
+                            val end = (match.groupValues[3].toIntOrNull()?.minus(1) ?: start)
+                            if (start !in 0..9 || end !in start..9) return@itemLoop
+                            val teacher = normalizePersonalTimetableTeacher(
+                                teacherRegex.find(itemText)?.groupValues?.getOrNull(1).orEmpty()
+                            )
+                            result += PersonalMeeting(
+                                name,
+                                match.groupValues[5].trim(),
+                                dayCol,
+                                start,
+                                end - start + 1,
+                                normalizeWeekText(match.groupValues[1]),
+                                normalizePersonalTimetableRoom(match.groupValues[4]),
+                                teacher
+                            )
+                        }
+                    } else {
+                        // Newer timetable pages can use plain text cells instead of
+                        // courselists-item nodes.
+                        courseRegex.findAll(clean(cell.text())).forEach courseLoop@{ match ->
+                            val start = match.groupValues[4].toIntOrNull()?.minus(1) ?: return@courseLoop
+                            val end = match.groupValues[5].toIntOrNull()?.minus(1) ?: start
+                            if (start !in 0..9 || end !in start..9) return@courseLoop
+                            result += PersonalMeeting(
+                                clean(match.groupValues[1]),
+                                match.groupValues[7].trim(),
+                                dayCol,
+                                start,
+                                end - start + 1,
+                                normalizeWeekText(match.groupValues[3]),
+                                normalizePersonalTimetableRoom(match.groupValues[6]),
+                                normalizePersonalTimetableTeacher(match.groupValues[2])
+                            )
+                        }
+                    }
+                    if (rowspan > 1) {
+                        for (c in dayCol until minOf(7, dayCol + colspan)) {
+                            remainingRowSpans[c] = maxOf(remainingRowSpans[c], rowspan)
+                        }
+                    }
+                    dayCol += colspan
                 }
-                // Newer timetable pages can use plain text cells instead of
-                // courselists-item nodes.
-                courseRegex.findAll(clean(cell)).forEach courseLoop@ { match ->
-                    val start = match.groupValues[3].toIntOrNull()?.minus(1) ?: return@courseLoop
-                    val end = match.groupValues[4].toIntOrNull()?.minus(1) ?: start
-                    if (start !in 0..9 || end !in start..9) return@courseLoop
-                    result += PersonalMeeting(clean(match.groupValues[1]), match.groupValues[6].trim(), index - 1, start, end - start + 1, normalizeWeekText(match.groupValues[2]), clean(match.groupValues[5]))
+                for (c in remainingRowSpans.indices) {
+                    if (remainingRowSpans[c] > 0) remainingRowSpans[c]--
                 }
             }
         }
@@ -1815,6 +2226,8 @@ class SdauCourseRepository {
         private val RETRYABLE_HTTP_STATUSES = setOf(408, 425, 429)
         private val PUBLIC_SCHEDULE_CONTAINER_KEYS = setOf("rows", "data", "list", "result", "records")
         private const val BASE_URL = "https://jw.sdau.edu.cn"
+        private const val LOGIN_NOTICE_PAGE_PATH = "/framework/main_index_tzgg_new.htmlx"
+        private const val MAX_LOGIN_NOTICE_ACKS = 5
         private const val PUBLIC_SCHEDULE_MIRROR_BASE = "https://gitee.com/sleexy/onlinedata/raw/master"
     }
 }

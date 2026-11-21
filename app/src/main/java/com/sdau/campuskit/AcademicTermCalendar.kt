@@ -35,6 +35,17 @@ internal object AcademicTermCalendar {
         return if (days < 0) 0 else (days / 7 + 1).coerceIn(1, 20).toInt()
     }
 
+    fun weekForLocalDate(term: String, date: LocalDate): Int? {
+        val start = startDate(term)
+        val startLocalDate = LocalDate.of(
+            start.get(Calendar.YEAR),
+            start.get(Calendar.MONTH) + 1,
+            start.get(Calendar.DAY_OF_MONTH)
+        )
+        val days = date.toEpochDay() - startLocalDate.toEpochDay()
+        return if (days < 0) null else (days / 7 + 1).toInt()
+    }
+
     fun daysUntilStart(term: String, now: Calendar = Calendar.getInstance()): Int =
         (-daysFromStart(term, now)).coerceAtLeast(0).toInt()
 

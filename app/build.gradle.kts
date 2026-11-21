@@ -1,4 +1,4 @@
-﻿import java.util.Properties
+import java.util.Properties
 
 plugins {
     id("com.android.application")
@@ -21,8 +21,8 @@ android {
         applicationId = "com.sdau.campuskit"
         minSdk = 26
         targetSdk = 34
-        versionCode = 21
-        versionName = "0.4.6"
+        versionCode = 22
+        versionName = "0.4.7"
         androidResources.localeFilters += arrayOf("zh", "en")
     }
 

@@ -2121,9 +2121,25 @@ class MainActivity : ComponentActivity() {
             ?.takeIf { it.isNotEmpty() }
             ?.take(180)
             ?: "教务系统暂时不可用，请稍后重试"
+        val passwordChangeRequired = error is PasswordChangeRequiredException
         loginStatus?.apply {
             text = "查询失败：$detail"
             visibility = View.VISIBLE
+            isClickable = passwordChangeRequired
+            paintFlags = if (passwordChangeRequired) {
+                paintFlags or Paint.UNDERLINE_TEXT_FLAG
+            } else {
+                paintFlags and Paint.UNDERLINE_TEXT_FLAG.inv()
+            }
+            if (passwordChangeRequired) {
+                setOnClickListener {
+                    runCatching {
+                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://jw.sdau.edu.cn")))
+                    }
+                }
+            } else {
+                setOnClickListener(null)
+            }
         }
     }
 
