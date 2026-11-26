@@ -182,26 +182,45 @@ internal object SchoolCalendarConfig {
     }
 
     private fun download(): String? {
-        val connection = (URL(CONFIG_URL).openConnection() as HttpURLConnection).apply {
-            connectTimeout = CONNECT_TIMEOUT_MILLIS
-            readTimeout = READ_TIMEOUT_MILLIS
-            requestMethod = "GET"
-            useCaches = false
-            setRequestProperty("Accept", "text/plain,application/json,*/*")
-            setRequestProperty("User-Agent", "SDAU-ClassSchedule-Android/2.0")
-            setRequestProperty("Accept-Encoding", "identity")
-        }
-        return try {
-            if (connection.responseCode !in 200..299) {
-                connection.errorStream?.close()
-                null
-            } else {
-                connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                    .takeIf { it.isNotBlank() }
+        val termRecords = PocketBaseBackend.fetchRecords(
+            collection = "academic_terms",
+            perPage = 200,
+            connectTimeoutMs = CONNECT_TIMEOUT_MILLIS,
+            readTimeoutMs = READ_TIMEOUT_MILLIS
+        )
+        if (termRecords.length() == 0) return null
+        val terms = JSONObject()
+        for (index in 0 until termRecords.length()) {
+            val row = termRecords.optJSONObject(index) ?: continue
+            val term = row.optString("term").trim()
+            val startDate = row.optString("start_date").trim()
+            if (term.isNotEmpty() && startDate.isNotEmpty()) {
+                terms.put(term, startDate)
             }
-        } finally {
-            connection.disconnect()
         }
+        if (terms.length() == 0) return null
+
+        val holidays = org.json.JSONArray()
+        val holidayRecords = runCatching {
+            PocketBaseBackend.fetchRecords(
+                collection = "holidays",
+                filter = "is_active=true",
+                perPage = 200,
+                connectTimeoutMs = CONNECT_TIMEOUT_MILLIS,
+                readTimeoutMs = READ_TIMEOUT_MILLIS
+            )
+        }.getOrNull()
+        if (holidayRecords != null) {
+            for (index in 0 until holidayRecords.length()) {
+                val row = holidayRecords.optJSONObject(index) ?: continue
+                val dateRange = row.optString("date_range").trim()
+                if (dateRange.isNotEmpty()) holidays.put(dateRange)
+            }
+        }
+        return JSONObject().apply {
+            put("terms", terms)
+            put("holidays", holidays)
+        }.toString()
     }
 
     private fun encodeLocalTerms(terms: Map<String, LocalDate>): String {

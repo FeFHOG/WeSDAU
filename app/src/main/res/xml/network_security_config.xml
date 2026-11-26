@@ -5,5 +5,6 @@
         <domain includeSubdomains="true">gysd.sdau.edu.cn</domain>
         <domain includeSubdomains="true">xgznms.sdau.edu.cn</domain>
         <domain includeSubdomains="true">reserv.sdau.edu.cn</domain>
+        <domain>129.225.141.137</domain>
     </domain-config>
 </network-security-config>

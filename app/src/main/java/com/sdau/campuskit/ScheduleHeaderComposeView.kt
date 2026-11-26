@@ -92,8 +92,8 @@ internal class ScheduleHeaderComposeView(
                     HeaderIconButton(
                         iconRes = R.drawable.ic_menu_login,
                         description = "退出登录",
-                        widthDp = 48,
-                        horizontalPaddingDp = 11,
+                        widthDp = 44,
+                        horizontalPaddingDp = 9,
                         enabled = true,
                         onClick = onLogout
                     )
@@ -101,8 +101,8 @@ internal class ScheduleHeaderComposeView(
                         HeaderIconButton(
                             iconRes = R.drawable.ic_menu_refresh,
                             description = "刷新课表",
-                            widthDp = 48,
-                            horizontalPaddingDp = 11,
+                            widthDp = 44,
+                            horizontalPaddingDp = 9,
                             enabled = !refreshInProgress,
                             alpha = if (refreshInProgress) .5f else 1f,
                             onClick = onRefresh
@@ -112,8 +112,8 @@ internal class ScheduleHeaderComposeView(
                     HeaderIconButton(
                         iconRes = R.drawable.ic_more,
                         description = "更多操作",
-                        widthDp = 56,
-                        horizontalPaddingDp = 12,
+                        widthDp = 52,
+                        horizontalPaddingDp = 10,
                         enabled = true,
                         modifier = Modifier.onGloballyPositioned { coordinates ->
                             val bounds = coordinates.boundsInWindow()

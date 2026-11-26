@@ -54,3 +54,6 @@ desktop.ini
 
 # Protect the entire signing directory
 /signing/
+
+# Local private dashboard (contains admin credentials)
+wesdau_dashboard.html

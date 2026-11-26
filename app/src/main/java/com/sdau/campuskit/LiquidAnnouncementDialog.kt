@@ -63,6 +63,7 @@ internal class LiquidAnnouncementDialogView(
     announcement: String,
     imageUrls: List<String> = emptyList(),
     preloadedImages: List<Bitmap?> = emptyList(),
+    extraUrls: List<String> = emptyList(),
     onCancel: () -> Unit,
     onConfirm: () -> Unit,
     onOpenUrl: (String) -> Unit
@@ -77,6 +78,7 @@ internal class LiquidAnnouncementDialogView(
                     announcement = announcement,
                     imageUrls = imageUrls,
                     preloadedImages = preloadedImages,
+                    extraUrls = extraUrls,
                     onCancel = onCancel,
                     onConfirm = onConfirm,
                     onOpenUrl = onOpenUrl
@@ -97,6 +99,7 @@ private fun LiquidAnnouncementDialog(
     announcement: String,
     imageUrls: List<String>,
     preloadedImages: List<Bitmap?>,
+    extraUrls: List<String>,
     onCancel: () -> Unit,
     onConfirm: () -> Unit,
     onOpenUrl: (String) -> Unit
@@ -105,7 +108,12 @@ private fun LiquidAnnouncementDialog(
     val contentColor = themeColors.primaryText
     val secondaryColor = contentColor.copy(alpha = 0.68f)
     val snapshotImage = remember(pageSnapshot) { pageSnapshot?.asImageBitmap() }
-    val links = remember(announcement) { extractAnnouncementLinks(announcement) }
+    val links = remember(announcement, extraUrls) {
+        (extraUrls + extractAnnouncementLinks(announcement))
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+    }
     val announcementContent = remember(announcement) { removeAnnouncementLinks(announcement) }
     val backdrop = rememberLayerBackdrop()
     // 公告配图：弹窗打开前已在后台预加载，多张图横向滑动切换，点击用浏览器打开大图。

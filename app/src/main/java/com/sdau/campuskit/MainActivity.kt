@@ -298,6 +298,7 @@ class MainActivity : ComponentActivity() {
     private var updateOverlay: View? = null
     private var announcementOverlay: LiquidAnnouncementDialogView? = null
     private var pendingAnnouncementInfo: String? = null
+    private var pendingAnnouncementUrls: List<String> = emptyList()
     /** 公告配图 URL 列表（多张，弹窗内滑动切换）。 */
     private var pendingAnnouncementImageUrls: List<String> = emptyList()
     /** 与 pendingAnnouncementImageUrls 顺序配对的预加载位图（checkForOnlineUpdate 线程下载）。 */
@@ -441,7 +442,8 @@ class MainActivity : ComponentActivity() {
         val announcementEnabled: Boolean = false,
         val announcementInfo: String = "",
         /** 公告配图列表：tpinfo 支持多张（空白/逗号分隔），空列表表示无图。 */
-        val announcementImageUrls: List<String> = emptyList()
+        val announcementImageUrls: List<String> = emptyList(),
+        val announcementUrls: List<String> = emptyList(),
     )
     private data class PendingLiquidToast(
         val message: String,
@@ -480,7 +482,10 @@ class MainActivity : ComponentActivity() {
         }
         CourseWidgetProvider.cancelLegacyNetworkRefresh(this)
         startPublicScheduleSyncIfNeeded(inferredCurrentTerm())
-        if (hasLocalCourseCache()) showSchedulePage() else if (restoreLastPublicSchedule()) showSchedulePage() else showLoginPage(false)
+        if (hasLocalCourseCache()) {
+            showSchedulePage()
+            backfillStudentProfileIfNeeded()
+        } else if (restoreLastPublicSchedule()) showSchedulePage() else showLoginPage(false)
         reminderBackgroundGuide.restoreState(state?.getBundle("reminder_background_guide"))
         checkForOnlineUpdate()
         SchoolCalendarConfig.refreshAsync(this) { onSchoolCalendarUpdated() }
@@ -489,8 +494,33 @@ class MainActivity : ComponentActivity() {
 
     // A cloud calendar that arrives after the first render changes both the week number and
     // which courses fall on a holiday, so the visible page is rebuilt.
+    private fun backfillStudentProfileIfNeeded() {
+        if (viewingPublicSchedule) return
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        val account = prefs.getString(KEY_ACCOUNT, "").orEmpty().trim()
+        val password = prefs.getString(KEY_PASSWORD, "").orEmpty()
+        if (account.isBlank() || account == "114514" || password.isBlank()) return
+        val hasMajor = !prefs.getString(KEY_STUDENT_MAJOR, "").isNullOrBlank()
+        val hasClass = !prefs.getString(KEY_STUDENT_CLASS, "").isNullOrBlank()
+        if (hasMajor && hasClass) return
+        networkExecutor.execute {
+            val profile = runCatching { SdauCourseRepository().queryStudentProfile(account, password) }.getOrNull()
+                ?: return@execute
+            prefs.edit()
+                .apply {
+                    if (profile.name.isNotBlank()) putString(KEY_STUDENT_NAME, profile.name)
+                    if (profile.major.isNotBlank()) putString(KEY_STUDENT_MAJOR, profile.major)
+                    if (profile.className.isNotBlank()) putString(KEY_STUDENT_CLASS, profile.className)
+                }
+                .apply()
+            PocketBaseTelemetry.syncUserProfile(this@MainActivity)
+        }
+    }
+
     private fun onSchoolCalendarUpdated() {
-        if (isFinishing || isDestroyed || onLoginPage) return
+        if (isFinishing || isDestroyed) return
+        startPublicScheduleSyncIfNeeded(inferredCurrentTerm())
+        if (onLoginPage) return
         scheduleCalendarKey = null
         refreshScheduleCalendar()
     }
@@ -514,14 +544,27 @@ class MainActivity : ComponentActivity() {
                         }
                     }.getOrNull()
                 }
-                // 公告有效条件：有文字或有配图（纯图片公告也弹）。
-                val announcement = (update.announcementInfo.trim().takeIf { it.isNotEmpty() }
-                    ?: announcementImageUrls.takeIf { it.isNotEmpty() }?.let { "" }).takeIf {
-                    update.announcementEnabled && it != null &&
-                        preferences.getString(KEY_CONFIRMED_ANNOUNCEMENT, "") != update.announcementInfo.trim()
+                // 公告有效条件：有文字、有外链或有配图。
+                val announcementSignature = buildString {
+                    append(update.announcementInfo.trim())
+                    if (update.announcementUrls.isNotEmpty()) {
+                        append("|")
+                        append(update.announcementUrls.joinToString(","))
+                    }
                 }
+                val hasAnnouncementBody = update.announcementInfo.trim().isNotEmpty() ||
+                    update.announcementUrls.isNotEmpty() ||
+                    announcementImageUrls.isNotEmpty()
+                val announcement = if (
+                    update.announcementEnabled &&
+                    hasAnnouncementBody &&
+                    preferences.getString(KEY_CONFIRMED_ANNOUNCEMENT, "") != announcementSignature
+                ) {
+                    update.announcementInfo.trim()
+                } else null
                 runOnUiThread {
                     pendingAnnouncementInfo = announcement
+                    pendingAnnouncementUrls = if (announcement != null) update.announcementUrls else emptyList()
                     pendingAnnouncementImageUrls = announcementImageUrls
                     if (shouldShowUpdate) {
                         pendingApkUrl = update.url
@@ -537,40 +580,57 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun readRemoteUpdate(): RemoteUpdate? {
-        val connection = (URL(VERSION_URL).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 5000; readTimeout = 5000; requestMethod = "GET"; useCaches = false
-        }
-        val remoteText = connection.inputStream.bufferedReader().use { it.readText() }.trim()
-        connection.disconnect()
-        val json = runCatching { JSONObject(remoteText) }.getOrNull()
-        if (json == null) return remoteText.trim('"').toIntOrNull()?.let { RemoteUpdate(it, "", "", APK_URL) }
-        val code = json.optInt("latestVersionCode", json.optInt("versionCode", json.optInt("version", 0)))
-        val name = json.optString("latestVersionName", json.optString("versionName", ""))
-        val url = json.optString("downloadUrl", APK_URL).ifBlank { APK_URL }
-        val forceUpdate = json.optInt(
-            "forceupdate",
-            json.optInt("forcedupdate", json.optInt("forceUpdate", 0))
-        ) != 0
-        val changelog = when {
-            json.optJSONArray("changelog") != null -> {
-                val items = json.optJSONArray("changelog")!!
-                (0 until items.length()).joinToString("\n") { "• ${items.optString(it)}" }
-            }
-            else -> json.optString("changelog", "")
-        }
-        val announcementEnabled = json.optInt("ggkg", 0) != 0
+        val releases = PocketBaseBackend.fetchRecords(
+            collection = "app_releases",
+            filter = "is_active=true",
+            sort = "-version_code",
+            perPage = 1,
+            connectTimeoutMs = 5000,
+            readTimeoutMs = 5000
+        )
+        val releaseRow = releases.optJSONObject(0)
+        val code = releaseRow?.optInt("version_code", 0) ?: 0
+        val name = releaseRow?.optString("version_name", "").orEmpty()
+        val explicitUrl = releaseRow?.optString("download_url", "").orEmpty().trim()
+        val fileUrl = releaseRow?.let { PocketBaseBackend.fileUrl(it, it.optString("apk_file", "")) }.orEmpty()
+        val url = explicitUrl.ifBlank { fileUrl }.ifBlank { APK_URL }
+        val forceUpdate = releaseRow?.optBoolean("force_update", false) == true
+        val changelog = releaseRow?.optString("changelog", "").orEmpty()
+
+        val announcementRow = runCatching {
+            PocketBaseBackend.fetchRecords(
+                collection = "announcements",
+                filter = "is_active=true",
+                sort = "-created",
+                perPage = 1,
+                connectTimeoutMs = 5000,
+                readTimeoutMs = 5000
+            ).optJSONObject(0)
+        }.getOrNull()
+        val announcementEnabled = announcementRow != null
         // 公告正文里 ### 表示换行，#### 表示换行并多空一行；更长的连续 # 按两个换行处理。
-        val announcementInfo = json.optString("gginfo", "").replace(Regex("""#{3,}""")) { run ->
-            if (run.value.length == 3) "\n" else "\n\n"
-        }
-        // tpinfo 支持多张图片：JSON 数组，或用空格/逗号/换行分隔的多个 URL。
-        val announcementImageUrls = json.optJSONArray("tpinfo")?.let { items ->
-            (0 until items.length()).mapNotNull { items.optString(it).trim().takeIf(String::isNotEmpty) }
-        } ?: json.optString("tpinfo", "").trim()
-            .takeIf { it.isNotEmpty() }
-            ?.split(Regex("[\\s,，;；\\n]+"))
-            ?.mapNotNull { it.trim().takeIf(String::isNotEmpty) }
-            .orEmpty()
+        val announcementInfo = announcementRow?.optString("content", "").orEmpty()
+            .replace(Regex("""#{3,}""")) { run ->
+                if (run.value.length == 3) "\n" else "\n\n"
+            }
+        val announcementUrls = announcementRow?.optString("url", "")?.trim().orEmpty()
+            .split(Regex("""[\s,]+"""))
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+        val announcementImageUrls = announcementRow?.let { row ->
+            val images = row.optJSONArray("images")
+            if (images != null) {
+                (0 until images.length()).mapNotNull { index ->
+                    PocketBaseBackend.fileUrl(row, images.optString(index)).takeIf(String::isNotEmpty)
+                }
+            } else {
+                PocketBaseBackend.fileUrl(row, row.optString("images", ""))
+                    .takeIf(String::isNotEmpty)
+                    ?.let(::listOf)
+                    .orEmpty()
+            }
+        }.orEmpty()
+        if (releaseRow == null && announcementRow == null) return null
         return RemoteUpdate(
             code,
             name,
@@ -579,14 +639,18 @@ class MainActivity : ComponentActivity() {
             forceUpdate,
             announcementEnabled,
             announcementInfo,
-            announcementImageUrls
+            announcementImageUrls,
+            announcementUrls,
         )
     }
 
     private fun showPendingAnnouncement() {
-        val info = pendingAnnouncementInfo?.takeIf { it.isNotBlank() }
-            ?: pendingAnnouncementImageUrls.takeIf { it.isNotEmpty() }?.let { "" }
-            ?: return
+        val hasContent = !pendingAnnouncementInfo.isNullOrBlank() ||
+            pendingAnnouncementUrls.isNotEmpty() ||
+            pendingAnnouncementImageUrls.isNotEmpty()
+        if (!hasContent) return
+        val info = pendingAnnouncementInfo.orEmpty()
+        val extraUrls = pendingAnnouncementUrls
         if (updateOverlay != null || announcementOverlay != null || announcementDialogCapturePending) return
         announcementDialogCapturePending = true
         captureUpdateBackdrop { pageSnapshot ->
@@ -602,12 +666,21 @@ class MainActivity : ComponentActivity() {
                 announcement = info,
                 imageUrls = pendingAnnouncementImageUrls,
                 preloadedImages = pendingAnnouncementImages.takeIf { pendingAnnouncementImageUrls.isNotEmpty() } ?: emptyList(),
+                extraUrls = extraUrls,
                 onCancel = { hideAnnouncementDialog() },
                 onConfirm = {
+                    val signature = buildString {
+                        append(info.trim())
+                        if (extraUrls.isNotEmpty()) {
+                            append("|")
+                            append(extraUrls.joinToString(","))
+                        }
+                    }
                     getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
-                        .putString(KEY_CONFIRMED_ANNOUNCEMENT, info)
+                        .putString(KEY_CONFIRMED_ANNOUNCEMENT, signature)
                         .apply()
                     pendingAnnouncementInfo = null
+                    pendingAnnouncementUrls = emptyList()
                     pendingAnnouncementImageUrls = emptyList()
                     pendingAnnouncementImages = emptyList()
                     hideAnnouncementDialog()
@@ -622,8 +695,19 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun openAnnouncementUrl(url: String) {
+        val trimmed = url.trim()
+        if (trimmed.isBlank()) return
+        val normalized = if (
+            !trimmed.contains("://") &&
+            !trimmed.startsWith("mailto:", ignoreCase = true) &&
+            !trimmed.startsWith("tel:", ignoreCase = true)
+        ) {
+            "http://$trimmed"
+        } else {
+            trimmed
+        }
         runCatching {
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(normalized)))
         }.onFailure {
             showLiquidToast("无法打开公告链接", LiquidToastVisual.ERROR)
         }
@@ -1161,7 +1245,7 @@ class MainActivity : ComponentActivity() {
         val account = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
             .getString(KEY_ACCOUNT, "")
             .orEmpty()
-        return scoreTermsForAccount(account).asReversed()
+        return listOf(ALL_SCORE_TERMS_LABEL) + scoreTermsForAccount(account).asReversed()
     }
 
     private fun allScoreTerms(account: String): List<String> {
@@ -1177,10 +1261,11 @@ class MainActivity : ComponentActivity() {
 
     private fun selectedScoreTerm(): String {
         val options = scoreTermOptions()
+        val defaultTerm = inferredCurrentTerm().takeIf { it in options } ?: options.first()
         return getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-            .getString(KEY_SCORE_TERM, options.first()).orEmpty()
+            .getString(KEY_SCORE_TERM, defaultTerm).orEmpty()
             .takeIf { it in options }
-            ?: options.first()
+            ?: defaultTerm
     }
 
     private fun semesterOptions(account: String? = null): Array<String> =
@@ -1761,9 +1846,12 @@ class MainActivity : ComponentActivity() {
                         .putString(KEY_TERM, selectedSemester)
                         .putString(KEY_SCORE_TERM, selectedSemester)
                         .putString(KEY_STUDENT_NAME, profile?.name.orEmpty())
+                        .putString(KEY_STUDENT_MAJOR, profile?.major.orEmpty())
+                        .putString(KEY_STUDENT_CLASS, profile?.className.orEmpty())
                         .remove(KEY_SCORES)
                         .remove(KEY_EXAMS)
                         .apply()
+                    PocketBaseTelemetry.syncUserProfile(this@MainActivity)
                     savePasswordCache(id, pwd)
                     saveStudentNameCache(id, profile?.name.orEmpty())
                     // 同一账号/学期重新登录时保留本地备注；仅读取账号自己的缓存，避免串号。
@@ -1780,6 +1868,7 @@ class MainActivity : ComponentActivity() {
                     showSchedulePage()
                 }
             } catch (error: Exception) {
+                PocketBaseTelemetry.reportError(this@MainActivity, "login_courses", error)
                 runOnUiThread {
                     if (
                         requestGeneration != academicSessionGeneration ||
@@ -2483,6 +2572,7 @@ class MainActivity : ComponentActivity() {
                     if (changed) refreshVisibleExams()
                 }
             } catch (error: Exception) {
+                PocketBaseTelemetry.reportError(this@MainActivity, "exams", error)
                 runOnUiThread {
                     if (
                         sessionGeneration != academicSessionGeneration ||
@@ -2670,6 +2760,7 @@ class MainActivity : ComponentActivity() {
                     if (selectedScoreTerm() != term) refreshScores()
                 }
             } catch (error: Exception) {
+                PocketBaseTelemetry.reportError(this@MainActivity, "scores", error)
                 runOnUiThread {
                     if (
                         sessionGeneration != academicSessionGeneration ||
@@ -3300,6 +3391,7 @@ class MainActivity : ComponentActivity() {
                     refreshVisibleEmptyRooms()
                 }
             } catch (error: Exception) {
+                PocketBaseTelemetry.reportError(this@MainActivity, "empty_room", error)
                 runOnUiThread {
                     if (generation != emptyRoomRequestGeneration) return@runOnUiThread
                     emptyRoomsLoading = false
@@ -4885,6 +4977,7 @@ class MainActivity : ComponentActivity() {
                     showLiquidToast("课表已更新", LiquidToastVisual.SUCCESS, 2_000L)
                 }
             } catch (error: Exception) {
+                PocketBaseTelemetry.reportError(this@MainActivity, "refresh_courses", error)
                 runOnUiThread {
                     if (
                         requestGeneration != scheduleRefreshGeneration ||
@@ -5148,6 +5241,7 @@ class MainActivity : ComponentActivity() {
                     trainingPlanCache = it
                     page.showResult(it)
                 }.onFailure {
+                    PocketBaseTelemetry.reportError(this@MainActivity, "training_plan", it)
                     page.showError(it.message?.take(180) ?: "培养方案查询失败，请稍后重试")
                 }
             }
@@ -11063,6 +11157,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        PocketBaseTelemetry.onBackground()
         dormPageResumed = false
         stopDormHistoryPolling()
         dormRechargeVerificationRunnable?.let(window.decorView::removeCallbacks)
@@ -11072,6 +11167,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        PocketBaseTelemetry.onForeground(this)
         dormPageResumed = true
         scheduleDormHistoryPoll()
         refreshScheduleCalendar()
@@ -11216,6 +11312,8 @@ class MainActivity : ComponentActivity() {
         private const val KEY_PASSWORD = "password"
         private const val KEY_PASSWORD_PREFIX = "password_cache"
         private const val KEY_STUDENT_NAME = "student_name"
+        private const val KEY_STUDENT_MAJOR = "student_major"
+        private const val KEY_STUDENT_CLASS = "student_class"
         private const val KEY_STUDENT_NAME_PREFIX = "student_name_cache"
         private const val KEY_TERM = "term"
         private const val KEY_SCORE_TERM = "score_term"
@@ -11229,7 +11327,8 @@ class MainActivity : ComponentActivity() {
         private const val KEY_PUBLIC_LAST_CLASS = "public_last_class"
         private const val KEY_SCORES = "scores_cache"
         private const val KEY_SCORES_PREFIX = "scores_cache_account"
-        private const val SCORE_STATS_SCOPE = "all_terms_v2"
+        private const val ALL_SCORE_TERMS_LABEL = "全部"
+        private const val SCORE_STATS_SCOPE = "term_or_all_v3"
         private const val KEY_EXAMS = "exams_cache"
         private const val KEY_EXAMS_PREFIX = "exams_cache_account"
         private const val KEY_COLOR_MAP = "course_color_map"

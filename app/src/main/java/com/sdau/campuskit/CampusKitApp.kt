@@ -12,6 +12,7 @@ class CampusKitApp : Application() {
         super.onCreate()
         SchoolCalendarConfig.initialize(this)
         DormPowerAuth.initialize(this)
+        PocketBaseTelemetry.initialize(this)
         // Best effort and off the main thread: a cold start with no network keeps
         // the cached (or heuristic) dates instead of waiting for the server.
         SchoolCalendarConfig.refreshAsync(this)
