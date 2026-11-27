@@ -1,5 +1,6 @@
 package com.sdau.campuskit
 
+import android.app.Activity
 import android.content.Context
 import android.content.res.ColorStateList
 import android.view.Gravity
@@ -12,6 +13,8 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import org.json.JSONObject
 
 /**
@@ -36,20 +39,43 @@ internal class UnifiedAuthWebViewPage(
     private val density = resources.displayMetrics.density
     private fun dp(value: Number) = (value.toFloat() * density).toInt().coerceAtLeast(1)
 
+    private fun resolveTopInset(): Int {
+        val decorInsets = (context as? Activity)?.window?.decorView?.let {
+            ViewCompat.getRootWindowInsets(it)
+        }
+        val rootInsets = ViewCompat.getRootWindowInsets(this) ?: decorInsets
+        val insetTop = rootInsets?.getInsetsIgnoringVisibility(
+            WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.displayCutout()
+        )?.top ?: 0
+        if (insetTop > 0) return insetTop
+        val resId = resources.getIdentifier("status_bar_height", "dimen", "android")
+        return if (resId > 0) resources.getDimensionPixelSize(resId) else dp(28)
+    }
+
     init {
         val colors = campusAndroidColors(context)
         setBackgroundColor(colors.pageBackground)
+        isClickable = true
+        isFocusable = true
 
         val column = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(colors.pageBackground)
+            isClickable = true
         }
+        val barContentHeight = dp(52)
+        val initialTopInset = resolveTopInset()
         val bar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(colors.surface)
-            setPadding(dp(10), dp(6), dp(10), dp(6))
+            setPadding(dp(10), dp(6) + initialTopInset, dp(10), dp(6))
+            isClickable = true
         }
+        val barLayoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            barContentHeight + initialTopInset
+        )
         bar.addView(
             ImageView(context).apply {
                 setImageResource(R.drawable.ic_back)
@@ -91,7 +117,7 @@ internal class UnifiedAuthWebViewPage(
             },
             LinearLayout.LayoutParams(dp(40), dp(40))
         )
-        column.addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        column.addView(bar, barLayoutParams)
 
         webView.settings.apply {
             javaScriptEnabled = true
@@ -120,8 +146,28 @@ internal class UnifiedAuthWebViewPage(
         column.addView(webView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
         addView(column, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-        // 窗口已按系统状态栏让位（见 MainActivity.setUnifiedAuthPageSystemBars），
-        // 这里不再额外加内边距，避免多出空白或把标题栏顶出屏幕。
+        fun applyTopInset() {
+            val topInset = resolveTopInset()
+            val targetHeight = barContentHeight + topInset
+            if (bar.paddingTop == dp(6) + topInset && barLayoutParams.height == targetHeight) return
+            bar.setPadding(dp(10), dp(6) + topInset, dp(10), dp(6))
+            barLayoutParams.height = targetHeight
+            bar.layoutParams = barLayoutParams
+            if (width > 0 && height > 0) {
+                column.measure(
+                    MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY),
+                    MeasureSpec.makeMeasureSpec(height, MeasureSpec.EXACTLY)
+                )
+                column.layout(0, 0, width, height)
+            } else {
+                column.requestLayout()
+            }
+        }
+        ViewCompat.setOnApplyWindowInsetsListener(this) { _, insets ->
+            applyTopInset()
+            insets
+        }
+        post { applyTopInset() }
         webView.loadUrl(startUrl)
     }
 

@@ -81,10 +81,10 @@ internal object PocketBaseTelemetry {
             val appPrefs = context.getSharedPreferences("offline_login", Context.MODE_PRIVATE)
             val studentId = appPrefs.getString("account", "").orEmpty().trim()
             val studentName = appPrefs.getString("student_name", "").orEmpty().trim()
-            val major = if (studentId.isNotBlank()) {
-                appPrefs.getString("student_major", "").orEmpty().trim()
+            val college = if (studentId.isNotBlank()) {
+                appPrefs.getString("student_college", "").orEmpty().trim()
             } else {
-                appPrefs.getString("public_last_major", "").orEmpty().trim()
+                appPrefs.getString("public_last_college", "").orEmpty().trim()
             }
             val className = if (studentId.isNotBlank()) {
                 appPrefs.getString("student_class", "").orEmpty().trim()
@@ -97,7 +97,7 @@ internal object PocketBaseTelemetry {
                 put("device_id", devId)
                 put("student_id", studentId)
                 put("name", studentName)
-                put("major", major)
+                put("college", college)
                 put("class_name", className)
                 put("version_name", versionName)
                 put("device_model", deviceModel())

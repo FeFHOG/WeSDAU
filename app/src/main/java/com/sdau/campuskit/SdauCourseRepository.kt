@@ -92,7 +92,7 @@ data class RemoteScoreResult(
 data class RemoteStudentProfile(
     val name: String,
     val studentId: String,
-    val major: String = "",
+    val college: String = "",
     val className: String = "",
     val displayName: String = "$name-$studentId"
 )
@@ -245,7 +245,7 @@ class SdauCourseRepository {
             val body = requestStage("读取个人信息") { request(path, "GET", null) }
             if (isLoginPage(body)) throw IllegalStateException("登录状态已失效，请重新登录")
             parseStudentProfile(body, account)?.let { baseProfile ->
-                if (baseProfile.major.isNotBlank() && baseProfile.className.isNotBlank()) {
+                if (baseProfile.college.isNotBlank() && baseProfile.className.isNotBlank()) {
                     return baseProfile
                 }
                 val detailHtml = listOf("/grxx/xsxx", "/xsxj/xsxxList.do").firstNotNullOfOrNull { detailPath ->
@@ -254,9 +254,9 @@ class SdauCourseRepository {
                         ?.takeIf { it.isNotBlank() && !isLoginPage(it) }
                 }
                 if (detailHtml != null) {
-                    val detail = parseMajorAndClass(detailHtml)
+                    val detail = parseCollegeAndClass(detailHtml)
                     return baseProfile.copy(
-                        major = baseProfile.major.ifBlank { detail.first },
+                        college = baseProfile.college.ifBlank { detail.first },
                         className = baseProfile.className.ifBlank { detail.second }
                     )
                 }
@@ -1945,34 +1945,33 @@ class SdauCourseRepository {
 
     private fun normalizeGrade(value: String): String = clean(value).removeSuffix("级")
 
-    private fun parseMajorAndClass(html: String): Pair<String, String> {
+    private fun parseCollegeAndClass(html: String): Pair<String, String> {
         val doc = Jsoup.parse(html)
-        var major = ""
+        var college = ""
         var className = ""
-        // Try table cells first (e.g. <td>专业：</td><td>计算机科学与技术</td> or <td>专业</td><td>...</td>)
         doc.select("tr").forEach { row ->
             val cells = row.select("th, td").map { clean(it.text()) }
             for (i in 0 until cells.size - 1) {
                 val label = cells[i].trimEnd('：', ':').trim()
                 val value = cells[i + 1].trim()
                 if (value.isBlank() || value.endsWith("：") || value.endsWith(":")) continue
-                if (major.isBlank() && (label == "专业" || label == "专业名称")) {
-                    major = value
+                if (college.isBlank() && (label == "院系" || label == "学院" || label == "所属学院" || label == "所在院系" || label == "院系名称")) {
+                    college = value
                 } else if (className.isBlank() && (label == "班级" || label == "所在班级" || label == "行政班")) {
                     className = value
                 }
             }
         }
         val plainText = clean(doc.text())
-        if (major.isBlank()) {
-            major = Regex("(?:专业名称|专业)\\s*[：:]\\s*([^\\s<\\r\\n]+)")
+        if (college.isBlank()) {
+            college = Regex("(?:所属学院|所在院系|院系名称|学院|院系)\\s*[：:]\\s*([^\\s<\\r\\n]+)")
                 .find(plainText)?.groupValues?.getOrNull(1)?.trim().orEmpty()
         }
         if (className.isBlank()) {
             className = Regex("(?:所在班级|行政班|班级)\\s*[：:]\\s*([^\\s<\\r\\n]+)")
                 .find(plainText)?.groupValues?.getOrNull(1)?.trim().orEmpty()
         }
-        return major to className
+        return college to className
     }
 
     private fun parseStudentProfile(html: String, fallbackStudentId: String): RemoteStudentProfile? {
@@ -1990,11 +1989,11 @@ class SdauCourseRepository {
             "(?:姓名|名字)\\s*[：:]\\s*([^\\s<\\r\\n]+)",
             RegexOption.IGNORE_CASE
         ).find(plainText)?.groupValues?.getOrNull(1)?.trim().orEmpty()
-        val (major, className) = parseMajorAndClass(html)
+        val (college, className) = parseCollegeAndClass(html)
         val name = nameFromTitle.ifBlank { nameFromDetail }
         val studentId = idFromTitle.ifBlank { fallbackStudentId.trim() }
         return if (name.isNotBlank() && studentId.isNotBlank()) {
-            RemoteStudentProfile(name, studentId, major, className)
+            RemoteStudentProfile(name, studentId, college, className)
         } else {
             null
         }

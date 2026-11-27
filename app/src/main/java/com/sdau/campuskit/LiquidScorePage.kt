@@ -14,6 +14,7 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -22,9 +23,9 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
@@ -283,174 +284,181 @@ private fun ScoreLiquidScrollPage(
             pageGradient = pageGradient
         )
 
-        Column(
-            Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(start = 20.dp, top = 18.dp, end = 20.dp, bottom = 96.dp)
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = 20.dp, top = 18.dp, end = 20.dp, bottom = 96.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 18.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                BasicText(
-                    "成绩",
-                    style = TextStyle(
-                        color = textPrimary,
-                        fontSize = 28.sp,
-                        fontWeight = FontWeight.Bold,
-                        shadow = textShadow
-                    )
-                )
+            item(key = "score_header") {
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    ScoreReminderButton(
-                        enabled = scoreUpdatesEnabled,
-                        textPalette = textPalette,
-                        onClick = onScoreReminderClick
+                    BasicText(
+                        "成绩",
+                        style = TextStyle(
+                            color = textPrimary,
+                            fontSize = 28.sp,
+                            fontWeight = FontWeight.Bold,
+                            shadow = textShadow
+                        )
                     )
-                    ScoreTermSelector(
-                        term = result.term,
-                        backdrop = backdrop,
-                        expanded = termSelectorExpanded,
-                        textPalette = textPalette,
-                        onClick = onTermClick
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        ScoreReminderButton(
+                            enabled = scoreUpdatesEnabled,
+                            textPalette = textPalette,
+                            onClick = onScoreReminderClick
+                        )
+                        ScoreTermSelector(
+                            term = result.term,
+                            backdrop = backdrop,
+                            expanded = termSelectorExpanded,
+                            textPalette = textPalette,
+                            onClick = onTermClick
+                        )
+                    }
+                }
+            }
+
+            item(key = "score_summary") {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 8.dp)
+                        .drawBackdrop(
+                            backdrop = backdrop,
+                            shape = { RoundedRectangle(24.dp) },
+                            effects = {
+                                vibrancy()
+                                if (themeColors.isDark) {
+                                    colorControls(brightness = 0f, saturation = 0.54f)
+                                }
+                                blur(5.dp.toPx())
+                                lens(12.dp.toPx(), 24.dp.toPx())
+                            },
+                            shadow = null,
+                            highlight = {
+                                Highlight.Default.copy(alpha = if (themeColors.isDark) 0.10f else 0.50f)
+                            },
+                            onDrawSurface = {
+                                drawRect(
+                                    if (themeColors.isDark) themeColors.glassSurface
+                                    else Color.White.copy(alpha = 0.18f)
+                                )
+                            }
+                        )
+                        .padding(horizontal = 12.dp, vertical = 18.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    ScoreMetric(
+                        label = "平均成绩",
+                        value = result.averageScore,
+                        valueColor = Color(0xFFF56C7E),
+                        textSecondary = textSecondary,
+                        secondaryFontWeight = secondaryFontWeight,
+                        secondaryShadow = textShadow,
+                        valueFontWeight = scoreMetricFontWeight
+                    )
+                    ScoreMetric(
+                        label = "平均绩点",
+                        value = result.averageCreditGpa,
+                        valueColor = Color(0xFF838CC7),
+                        textSecondary = textSecondary,
+                        secondaryFontWeight = secondaryFontWeight,
+                        secondaryShadow = textShadow,
+                        valueFontWeight = scoreMetricFontWeight
+                    )
+                    ScoreMetric(
+                        label = "总学分",
+                        value = result.totalCredits,
+                        valueColor = if (themeColors.isDark) Color(0xFF8EA4FF) else Color(0xFF324099),
+                        textSecondary = textSecondary,
+                        secondaryFontWeight = secondaryFontWeight,
+                        secondaryShadow = textShadow,
+                        valueFontWeight = scoreMetricFontWeight
                     )
                 }
             }
 
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 18.dp)
-                    .drawBackdrop(
-                        backdrop = backdrop,
-                        shape = { RoundedRectangle(24.dp) },
-                        effects = {
-                            vibrancy()
-                            if (themeColors.isDark) {
-                                colorControls(brightness = 0f, saturation = 0.54f)
-                            }
-                            blur(5.dp.toPx())
-                            lens(12.dp.toPx(), 24.dp.toPx())
-                        },
-                        shadow = null,
-                        highlight = {
-                            Highlight.Default.copy(alpha = if (themeColors.isDark) 0.10f else 0.50f)
-                        },
-                        onDrawSurface = {
-                            drawRect(
-                                if (themeColors.isDark) themeColors.glassSurface
-                                else Color.White.copy(alpha = 0.18f)
-                            )
-                        }
-                    )
-                    .padding(horizontal = 12.dp, vertical = 18.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                ScoreMetric(
-                    label = "平均成绩",
-                    value = result.averageScore,
-                    valueColor = Color(0xFFF56C7E),
-                    textSecondary = textSecondary,
-                    secondaryFontWeight = secondaryFontWeight,
-                    secondaryShadow = textShadow,
-                    valueFontWeight = scoreMetricFontWeight
-                )
-                ScoreMetric(
-                    label = "平均绩点",
-                    value = result.averageCreditGpa,
-                    valueColor = Color(0xFF838CC7),
-                    textSecondary = textSecondary,
-                    secondaryFontWeight = secondaryFontWeight,
-                    secondaryShadow = textShadow,
-                    valueFontWeight = scoreMetricFontWeight
-                )
-                ScoreMetric(
-                    label = "总学分",
-                    value = result.totalCredits,
-                    valueColor = if (themeColors.isDark) Color(0xFF8EA4FF) else Color(0xFF324099),
-                    textSecondary = textSecondary,
-                    secondaryFontWeight = secondaryFontWeight,
-                    secondaryShadow = textShadow,
-                    valueFontWeight = scoreMetricFontWeight
-                )
-            }
-
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                result.records.forEachIndexed { index, record ->
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .drawBackdrop(
-                                backdrop = backdrop,
-                                shape = { RoundedRectangle(20.dp) },
-                                effects = {
-                                    vibrancy()
-                                    if (themeColors.isDark) {
-                                        colorControls(brightness = 0f, saturation = 0.54f)
-                                    }
-                                    lens(16.dp.toPx(), 32.dp.toPx())
-                                },
-                                highlight = {
-                                    Highlight.Default.copy(alpha = if (themeColors.isDark) 0.10f else 0.42f)
-                                },
-                                onDrawSurface = {
-                                    if (themeColors.isDark) drawRect(themeColors.glassSurface)
+            itemsIndexed(
+                items = result.records,
+                key = { index, record ->
+                    record.scoreRecordId.ifBlank { "${index}_${record.courseCode}_${record.courseName}" }
+                }
+            ) { index, record ->
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .drawBackdrop(
+                            backdrop = backdrop,
+                            shape = { RoundedRectangle(20.dp) },
+                            effects = {
+                                vibrancy()
+                                if (themeColors.isDark) {
+                                    colorControls(brightness = 0f, saturation = 0.54f)
                                 }
+                                lens(16.dp.toPx(), 32.dp.toPx())
+                            },
+                            shadow = null,
+                            highlight = {
+                                Highlight.Default.copy(alpha = if (themeColors.isDark) 0.10f else 0.42f)
+                            },
+                            onDrawSurface = {
+                                if (themeColors.isDark) drawRect(themeColors.glassSurface)
+                            }
+                        )
+                        .clickable(
+                            interactionSource = null,
+                            indication = null,
+                            role = Role.Button,
+                            onClick = { onScoreClick(record) }
+                        )
+                        .padding(horizontal = 17.dp, vertical = 15.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                        BasicText(
+                            record.courseName.ifBlank { "未命名课程" },
+                            modifier = Modifier.padding(bottom = 7.dp),
+                            style = TextStyle(
+                                color = textPrimary,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Bold,
+                                shadow = textShadow
                             )
-                            .clickable(
-                                interactionSource = null,
-                                indication = null,
-                                role = Role.Button,
-                                onClick = { onScoreClick(record) }
+                        )
+                        val details = buildList {
+                            if (record.courseCode.isNotBlank()) add(record.courseCode)
+                            if (record.credit.isNotBlank()) add("${record.credit} 学分")
+                        }.joinToString("  ·  ")
+                        BasicText(
+                            details.ifBlank { "课程成绩" },
+                            style = TextStyle(
+                                color = textSecondary,
+                                fontSize = 12.sp,
+                                fontWeight = secondaryFontWeight,
+                                shadow = textShadow
                             )
-                            .padding(horizontal = 17.dp, vertical = 15.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                        )
+                    }
+                    Box(
+                        Modifier.size(width = 58.dp, height = 48.dp),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Column(Modifier.weight(1f).padding(end = 12.dp)) {
-                            BasicText(
-                                record.courseName.ifBlank { "未命名课程" },
-                                modifier = Modifier.padding(bottom = 7.dp),
-                                style = TextStyle(
-                                    color = textPrimary,
-                                    fontSize = 16.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    shadow = textShadow
-                                )
+                        BasicText(
+                            record.score.ifBlank { "-" },
+                            style = TextStyle(
+                                Color(scoreColors.getOrElse(index) { 0xFF324099.toInt() }),
+                                22.sp,
+                                scoreMetricFontWeight
                             )
-                            val details = buildList {
-                                if (record.courseCode.isNotBlank()) add(record.courseCode)
-                                if (record.credit.isNotBlank()) add("${record.credit} 学分")
-                            }.joinToString("  ·  ")
-                            BasicText(
-                                details.ifBlank { "课程成绩" },
-                                style = TextStyle(
-                                    color = textSecondary,
-                                    fontSize = 12.sp,
-                                    fontWeight = secondaryFontWeight,
-                                    shadow = textShadow
-                                )
-                            )
-                        }
-                        Box(
-                            Modifier.size(width = 58.dp, height = 48.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            BasicText(
-                                record.score.ifBlank { "-" },
-                                style = TextStyle(
-                                    Color(scoreColors.getOrElse(index) { 0xFF324099.toInt() }),
-                                    22.sp,
-                                    scoreMetricFontWeight
-                                )
-                            )
-                        }
+                        )
                     }
                 }
             }

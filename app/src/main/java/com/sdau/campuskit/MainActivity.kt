@@ -500,16 +500,16 @@ class MainActivity : ComponentActivity() {
         val account = prefs.getString(KEY_ACCOUNT, "").orEmpty().trim()
         val password = prefs.getString(KEY_PASSWORD, "").orEmpty()
         if (account.isBlank() || account == "114514" || password.isBlank()) return
-        val hasMajor = !prefs.getString(KEY_STUDENT_MAJOR, "").isNullOrBlank()
+        val hasCollege = !prefs.getString(KEY_STUDENT_COLLEGE, "").isNullOrBlank()
         val hasClass = !prefs.getString(KEY_STUDENT_CLASS, "").isNullOrBlank()
-        if (hasMajor && hasClass) return
+        if (hasCollege && hasClass) return
         networkExecutor.execute {
             val profile = runCatching { SdauCourseRepository().queryStudentProfile(account, password) }.getOrNull()
                 ?: return@execute
             prefs.edit()
                 .apply {
                     if (profile.name.isNotBlank()) putString(KEY_STUDENT_NAME, profile.name)
-                    if (profile.major.isNotBlank()) putString(KEY_STUDENT_MAJOR, profile.major)
+                    if (profile.college.isNotBlank()) putString(KEY_STUDENT_COLLEGE, profile.college)
                     if (profile.className.isNotBlank()) putString(KEY_STUDENT_CLASS, profile.className)
                 }
                 .apply()
@@ -1846,7 +1846,7 @@ class MainActivity : ComponentActivity() {
                         .putString(KEY_TERM, selectedSemester)
                         .putString(KEY_SCORE_TERM, selectedSemester)
                         .putString(KEY_STUDENT_NAME, profile?.name.orEmpty())
-                        .putString(KEY_STUDENT_MAJOR, profile?.major.orEmpty())
+                        .putString(KEY_STUDENT_COLLEGE, profile?.college.orEmpty())
                         .putString(KEY_STUDENT_CLASS, profile?.className.orEmpty())
                         .remove(KEY_SCORES)
                         .remove(KEY_EXAMS)
@@ -5318,18 +5318,19 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * 网页页是整屏的，打开时连系统状态栏一起收起；关闭后恢复页面原有的系统栏样式。
+     * 网页页保持 edge-to-edge：顶部工具栏延伸到状态栏/刘海区下方，避免出现纯黑状态栏黑边；
+     * 关闭后恢复页面原有的系统栏样式。
      */
     private fun setUnifiedAuthPageSystemBars(active: Boolean) {
         if (active) {
-            WindowCompat.setDecorFitsSystemWindows(window, true)
-            WindowCompat.getInsetsController(window, window.decorView)
-                .hide(WindowInsetsCompat.Type.statusBars())
-            window.decorView.requestLayout()
+            WindowCompat.setDecorFitsSystemWindows(window, false)
+            setSystemBars(Color.TRANSPARENT)
+            WindowCompat.getInsetsController(window, window.decorView).isAppearanceLightStatusBars =
+                !activeThemeColors.isDark
+            unifiedAuthOverlay?.let { page ->
+                page.post { ViewCompat.requestApplyInsets(page) }
+            }
         } else {
-            // Hiding a bar is not undone by setting colors alone; show it explicitly first.
-            WindowCompat.getInsetsController(window, window.decorView)
-                .show(WindowInsetsCompat.Type.statusBars())
             restorePageSystemBars()
         }
     }
@@ -5355,7 +5356,7 @@ class MainActivity : ComponentActivity() {
         )
         content.addView(
             text(
-                "智能门锁和图书馆预约共用这份账号密码（与课表登录不一定相同），只保存在本机。",
+                "请填写山东农业大学统一门户账号密码",
                 12f,
                 colors.secondaryText,
                 Typeface.NORMAL
@@ -11312,7 +11313,7 @@ class MainActivity : ComponentActivity() {
         private const val KEY_PASSWORD = "password"
         private const val KEY_PASSWORD_PREFIX = "password_cache"
         private const val KEY_STUDENT_NAME = "student_name"
-        private const val KEY_STUDENT_MAJOR = "student_major"
+        private const val KEY_STUDENT_COLLEGE = "student_college"
         private const val KEY_STUDENT_CLASS = "student_class"
         private const val KEY_STUDENT_NAME_PREFIX = "student_name_cache"
         private const val KEY_TERM = "term"
