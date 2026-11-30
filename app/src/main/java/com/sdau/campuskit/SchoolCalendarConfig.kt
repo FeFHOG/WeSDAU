@@ -1,67 +1,34 @@
 package com.sdau.campuskit
 
 import android.content.Context
-import android.os.Handler
-import android.os.Looper
-import android.util.Log
 import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
 import java.time.LocalDate
 import java.time.temporal.ChronoUnit
 import java.util.Calendar
-import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicBoolean
 
-/** Term start dates and movable holidays, as published by the server. */
+/** Term start dates and movable holidays loaded from local preferences. */
 internal data class SchoolCalendarSnapshot(
     val terms: Map<String, LocalDate> = emptyMap(),
     val holidays: Set<LocalDate> = emptySet()
 )
 
 /**
- * Owns the school calendar that used to be compiled into the APK.
- *
- * The remote document is line oriented, not JSON despite its file name:
- *
- * ```
- * [terms]
- * 2026-2027-1:2026-09-07;
- * [hoildays]
- * 2026-09-25~2026-09-27:中秋节;
- * ```
+ * Owns the local school calendar cache and user-edited term start dates.
  *
  * Everything that decides "which week is it" reads this process-wide snapshot:
- * the schedule UI, the widget, the reminder alarm and the score worker. Only
- * [refreshAsync] touches the network and it never blocks those callers, so a
- * device that is offline (or a widget refresh before the first successful sync)
- * keeps using the cached copy and, failing that, the term-start heuristic in
- * [AcademicTermCalendar].
+ * the schedule UI, the widget, the reminder alarm and the score worker. No
+ * network requests are performed; if no cached or manual date exists for a term,
+ * callers fall back to the term-start heuristic in [AcademicTermCalendar].
  */
 internal object SchoolCalendarConfig {
-    private const val TAG = "SchoolCalendar"
-    private const val CONFIG_URL =
-        "https://raw.giteeusercontent.com/sleexy/onlinedata/raw/master/wesdau_time.json"
     private const val PREFS_NAME = "school_calendar_config"
     private const val KEY_RAW = "raw_text"
-    private const val KEY_SYNCED_AT = "synced_at"
     private const val KEY_LOCAL_TERMS = "local_terms"
-    private const val STALE_MILLIS = 6L * 60L * 60L * 1000L
-    private const val CONNECT_TIMEOUT_MILLIS = 8_000
-    private const val READ_TIMEOUT_MILLIS = 12_000
-
-    private val executor = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "school-calendar-sync").apply { isDaemon = true }
-    }
-    private val refreshing = AtomicBoolean(false)
-    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
-    private val updateCallbacks = CopyOnWriteArrayList<(Boolean) -> Unit>()
 
     @Volatile
     private var snapshot: SchoolCalendarSnapshot? = null
 
-    /** Dates the user fixed by hand; they win over the cloud copy for that term. */
+    /** Dates the user fixed by hand; they win over any cached copy for that term. */
     @Volatile
     private var localTerms: Map<String, LocalDate> = emptyMap()
 
@@ -78,7 +45,7 @@ internal object SchoolCalendarConfig {
         initialized = true
     }
 
-    /** Effective start date: a local correction first, then the server value. */
+    /** Effective start date: a local correction first, then the cached snapshot value. */
     fun termStart(term: String): LocalDate? {
         val key = term.trim()
         return localTerms[key] ?: snapshot?.terms?.get(key)
@@ -119,109 +86,8 @@ internal object SchoolCalendarConfig {
         ) in current.holidays
     }
 
-    /**
-     * Best-effort background refresh. Failures are logged and ignored: a stale
-     * snapshot is always better than blocking the caller or clearing the cache.
-     *
-     * [onResult] runs on the main thread with `true` once a new snapshot has been
-     * applied and `false` when the download or the parse failed. A screen that
-     * arrives while a refresh is already in flight is still notified, so the week
-     * number corrects itself instead of waiting for the next day boundary.
-     */
-    fun refreshAsync(
-        context: Context,
-        force: Boolean = false,
-        onResult: ((Boolean) -> Unit)? = null
-    ) {
-        val appContext = context.applicationContext ?: return
-        if (!force && !isStale(appContext)) {
-            onResult?.invoke(true)
-            return
-        }
-        onResult?.let { updateCallbacks.add(it) }
-        if (!refreshing.compareAndSet(false, true)) return
-        executor.execute {
-            var applied = false
-            try {
-                val remote = download() ?: return@execute
-                val parsed = SchoolCalendarParser.parse(remote)
-                // A captive portal or an error page must not erase known terms.
-                if (parsed.terms.isEmpty()) {
-                    Log.w(TAG, "Remote calendar has no term start dates; keeping the cached copy")
-                    return@execute
-                }
-                snapshot = parsed
-                preferences(appContext).edit()
-                    .putString(KEY_RAW, remote)
-                    .putLong(KEY_SYNCED_AT, System.currentTimeMillis())
-                    .apply()
-                applied = true
-            } catch (error: Exception) {
-                Log.w(TAG, "Could not refresh the school calendar", error)
-            } finally {
-                refreshing.set(false)
-                // Always drain the listeners: they hold a screen reference.
-                val callbacks = updateCallbacks.toList()
-                updateCallbacks.clear()
-                if (callbacks.isNotEmpty()) {
-                    mainHandler.post {
-                        callbacks.forEach { callback -> runCatching { callback(applied) } }
-                    }
-                }
-            }
-        }
-    }
-
     private fun preferences(context: Context) =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-
-    private fun isStale(context: Context): Boolean {
-        val syncedAt = preferences(context).getLong(KEY_SYNCED_AT, 0L)
-        if (syncedAt <= 0L) return true
-        return System.currentTimeMillis() - syncedAt > STALE_MILLIS
-    }
-
-    private fun download(): String? {
-        val termRecords = PocketBaseBackend.fetchRecords(
-            collection = "academic_terms",
-            perPage = 200,
-            connectTimeoutMs = CONNECT_TIMEOUT_MILLIS,
-            readTimeoutMs = READ_TIMEOUT_MILLIS
-        )
-        if (termRecords.length() == 0) return null
-        val terms = JSONObject()
-        for (index in 0 until termRecords.length()) {
-            val row = termRecords.optJSONObject(index) ?: continue
-            val term = row.optString("term").trim()
-            val startDate = row.optString("start_date").trim()
-            if (term.isNotEmpty() && startDate.isNotEmpty()) {
-                terms.put(term, startDate)
-            }
-        }
-        if (terms.length() == 0) return null
-
-        val holidays = org.json.JSONArray()
-        val holidayRecords = runCatching {
-            PocketBaseBackend.fetchRecords(
-                collection = "holidays",
-                filter = "is_active=true",
-                perPage = 200,
-                connectTimeoutMs = CONNECT_TIMEOUT_MILLIS,
-                readTimeoutMs = READ_TIMEOUT_MILLIS
-            )
-        }.getOrNull()
-        if (holidayRecords != null) {
-            for (index in 0 until holidayRecords.length()) {
-                val row = holidayRecords.optJSONObject(index) ?: continue
-                val dateRange = row.optString("date_range").trim()
-                if (dateRange.isNotEmpty()) holidays.put(dateRange)
-            }
-        }
-        return JSONObject().apply {
-            put("terms", terms)
-            put("holidays", holidays)
-        }.toString()
-    }
 
     private fun encodeLocalTerms(terms: Map<String, LocalDate>): String {
         val json = JSONObject()

@@ -2,7 +2,6 @@ package com.sdau.campuskit
 
 import android.Manifest
 import android.app.AlarmManager
-import android.app.DownloadManager
 import android.content.Context
 import android.content.ContentValues
 import android.content.ActivityNotFoundException
@@ -100,8 +99,6 @@ import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
 import java.util.concurrent.Executors
 import java.nio.charset.StandardCharsets
-import java.net.HttpURLConnection
-import java.net.URL
 import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -295,14 +292,6 @@ class MainActivity : ComponentActivity() {
     private var backgroundEditorOverlay: LiquidBackgroundEditorView? = null
     private var backgroundEditorPendingSource: File? = null
     private var backgroundEditorPreviewBitmap: Bitmap? = null
-    private var updateOverlay: View? = null
-    private var announcementOverlay: LiquidAnnouncementDialogView? = null
-    private var pendingAnnouncementInfo: String? = null
-    private var pendingAnnouncementUrls: List<String> = emptyList()
-    /** 公告配图 URL 列表（多张，弹窗内滑动切换）。 */
-    private var pendingAnnouncementImageUrls: List<String> = emptyList()
-    /** 与 pendingAnnouncementImageUrls 顺序配对的预加载位图（checkForOnlineUpdate 线程下载）。 */
-    private var pendingAnnouncementImages: List<Bitmap?> = emptyList()
     private var liquidToastOverlay: LiquidAppToastView? = null
     private var courseDragDeleteOverlay: LiquidCourseDeleteTargetView? = null
     private var courseDragSource: ScheduleGridView? = null
@@ -312,10 +301,6 @@ class MainActivity : ComponentActivity() {
     private var liquidToastDismissRunnable: Runnable? = null
     private var liquidToastDeferredRunnable: Runnable? = null
     private var liquidToastLoadingStartedAt = 0L
-    private var forceUpdateActive = false
-    private var updateDialogView: LiquidUpdateDialogView? = null
-    private var updateDialogCapturePending = false
-    private var announcementDialogCapturePending = false
     private var actionMenuCapturePending = false
     private var scoreTermMenuCapturePending = false
     private var scoreReminderCapturePending = false
@@ -325,34 +310,6 @@ class MainActivity : ComponentActivity() {
     private var publicOptionPickerCapturePending = false
     private var appearanceCapturePending = false
     private var refreshScheduleConfirmCapturePending = false
-    private var updateDownloadId: Long? = null
-    private var updateDownloadReceiverRegistered = false
-    private val updateDownloadReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) {
-            val downloadId = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L)
-            if (downloadId <= 0L || downloadId != updateDownloadId) return
-            val manager = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-            var successful = false
-            manager.query(DownloadManager.Query().setFilterById(downloadId)).use { cursor ->
-                if (cursor.moveToFirst()) {
-                    successful = cursor.getInt(
-                        cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS)
-                    ) == DownloadManager.STATUS_SUCCESSFUL
-                }
-            }
-            val uri = if (successful) manager.getUriForDownloadedFile(downloadId) else null
-            clearUpdateDownloadReceiver()
-            runOnUiThread {
-                updateDownloadId = null
-                if (uri != null) {
-                    installDownloadedApk(uri)
-                } else {
-                    updateDialogView?.setDownloading(false)
-                    Toast.makeText(this@MainActivity, "更新包下载失败，请重试", Toast.LENGTH_LONG).show()
-                }
-            }
-        }
-    }
     private var pendingPushEnable = false
     private var pendingScoreUpdateEnable = false
     private var pendingExactAlarmEnable = false
@@ -394,10 +351,8 @@ class MainActivity : ComponentActivity() {
             refreshScheduleCalendar()
         }
     }
-    private var pendingApkUrl = APK_URL
     private val networkExecutor = Executors.newSingleThreadExecutor()
     private val publicSyncExecutor = Executors.newSingleThreadExecutor()
-    private val updateExecutor = Executors.newSingleThreadExecutor()
     private val backgroundExecutor = Executors.newSingleThreadExecutor()
     private val backgroundPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let(::prepareCustomBackground)
@@ -433,18 +388,6 @@ class MainActivity : ComponentActivity() {
         }
         if (installedName.startsWith("V", ignoreCase = true)) installedName else "V$installedName"
     }
-    private data class RemoteUpdate(
-        val code: Int,
-        val name: String,
-        val changelog: String,
-        val url: String,
-        val forceUpdate: Boolean = false,
-        val announcementEnabled: Boolean = false,
-        val announcementInfo: String = "",
-        /** 公告配图列表：tpinfo 支持多张（空白/逗号分隔），空列表表示无图。 */
-        val announcementImageUrls: List<String> = emptyList(),
-        val announcementUrls: List<String> = emptyList(),
-    )
     private data class PendingLiquidToast(
         val message: String,
         val visual: LiquidToastVisual,
@@ -481,427 +424,11 @@ class MainActivity : ComponentActivity() {
             }
         }
         CourseWidgetProvider.cancelLegacyNetworkRefresh(this)
-        startPublicScheduleSyncIfNeeded(inferredCurrentTerm())
         if (hasLocalCourseCache()) {
             showSchedulePage()
-            backfillStudentProfileIfNeeded()
         } else if (restoreLastPublicSchedule()) showSchedulePage() else showLoginPage(false)
         reminderBackgroundGuide.restoreState(state?.getBundle("reminder_background_guide"))
-        checkForOnlineUpdate()
-        SchoolCalendarConfig.refreshAsync(this) { onSchoolCalendarUpdated() }
         window.decorView.post(::hideSystemNavigationBar)
-    }
-
-    // A cloud calendar that arrives after the first render changes both the week number and
-    // which courses fall on a holiday, so the visible page is rebuilt.
-    private fun backfillStudentProfileIfNeeded() {
-        if (viewingPublicSchedule) return
-        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-        val account = prefs.getString(KEY_ACCOUNT, "").orEmpty().trim()
-        val password = prefs.getString(KEY_PASSWORD, "").orEmpty()
-        if (account.isBlank() || account == "114514" || password.isBlank()) return
-        val hasCollege = !prefs.getString(KEY_STUDENT_COLLEGE, "").isNullOrBlank()
-        val hasClass = !prefs.getString(KEY_STUDENT_CLASS, "").isNullOrBlank()
-        if (hasCollege && hasClass) return
-        networkExecutor.execute {
-            val profile = runCatching { SdauCourseRepository().queryStudentProfile(account, password) }.getOrNull()
-                ?: return@execute
-            prefs.edit()
-                .apply {
-                    if (profile.name.isNotBlank()) putString(KEY_STUDENT_NAME, profile.name)
-                    if (profile.college.isNotBlank()) putString(KEY_STUDENT_COLLEGE, profile.college)
-                    if (profile.className.isNotBlank()) putString(KEY_STUDENT_CLASS, profile.className)
-                }
-                .apply()
-            PocketBaseTelemetry.syncUserProfile(this@MainActivity)
-        }
-    }
-
-    private fun onSchoolCalendarUpdated() {
-        if (isFinishing || isDestroyed) return
-        startPublicScheduleSyncIfNeeded(inferredCurrentTerm())
-        if (onLoginPage) return
-        scheduleCalendarKey = null
-        refreshScheduleCalendar()
-    }
-
-    private fun checkForOnlineUpdate() {
-        updateExecutor.execute {
-            try {
-                val update = readRemoteUpdate() ?: return@execute
-                val preferences = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-                val shouldShowUpdate = update.code > currentVersionCode &&
-                    (update.forceUpdate || preferences.getInt(KEY_UPDATE_STARTED_CODE, 0) < update.code)
-                val announcementImageUrls = update.announcementImageUrls
-                // 提前在后台线程下载全部公告配图，弹窗打开时直接展示，避免现场加载慢。
-                pendingAnnouncementImages = announcementImageUrls.map { url ->
-                    runCatching {
-                        val connection = (URL(url).openConnection() as HttpURLConnection).apply {
-                            connectTimeout = 5000; readTimeout = 5000; requestMethod = "GET"
-                        }
-                        connection.inputStream.use { BitmapFactory.decodeStream(it) }.also {
-                            connection.disconnect()
-                        }
-                    }.getOrNull()
-                }
-                // 公告有效条件：有文字、有外链或有配图。
-                val announcementSignature = buildString {
-                    append(update.announcementInfo.trim())
-                    if (update.announcementUrls.isNotEmpty()) {
-                        append("|")
-                        append(update.announcementUrls.joinToString(","))
-                    }
-                }
-                val hasAnnouncementBody = update.announcementInfo.trim().isNotEmpty() ||
-                    update.announcementUrls.isNotEmpty() ||
-                    announcementImageUrls.isNotEmpty()
-                val announcement = if (
-                    update.announcementEnabled &&
-                    hasAnnouncementBody &&
-                    preferences.getString(KEY_CONFIRMED_ANNOUNCEMENT, "") != announcementSignature
-                ) {
-                    update.announcementInfo.trim()
-                } else null
-                runOnUiThread {
-                    pendingAnnouncementInfo = announcement
-                    pendingAnnouncementUrls = if (announcement != null) update.announcementUrls else emptyList()
-                    pendingAnnouncementImageUrls = announcementImageUrls
-                    if (shouldShowUpdate) {
-                        pendingApkUrl = update.url
-                        showUpdateDialog(update)
-                    } else {
-                        showPendingAnnouncement()
-                    }
-                }
-            } catch (_: Exception) {
-                // 网络不可用时保持离线使用，不打扰课表页面。
-            }
-        }
-    }
-
-    private fun readRemoteUpdate(): RemoteUpdate? {
-        val releases = PocketBaseBackend.fetchRecords(
-            collection = "app_releases",
-            filter = "is_active=true",
-            sort = "-version_code",
-            perPage = 1,
-            connectTimeoutMs = 5000,
-            readTimeoutMs = 5000
-        )
-        val releaseRow = releases.optJSONObject(0)
-        val code = releaseRow?.optInt("version_code", 0) ?: 0
-        val name = releaseRow?.optString("version_name", "").orEmpty()
-        val explicitUrl = releaseRow?.optString("download_url", "").orEmpty().trim()
-        val fileUrl = releaseRow?.let { PocketBaseBackend.fileUrl(it, it.optString("apk_file", "")) }.orEmpty()
-        val url = explicitUrl.ifBlank { fileUrl }.ifBlank { APK_URL }
-        val forceUpdate = releaseRow?.optBoolean("force_update", false) == true
-        val changelog = releaseRow?.optString("changelog", "").orEmpty()
-
-        val announcementRow = runCatching {
-            PocketBaseBackend.fetchRecords(
-                collection = "announcements",
-                filter = "is_active=true",
-                sort = "-created",
-                perPage = 1,
-                connectTimeoutMs = 5000,
-                readTimeoutMs = 5000
-            ).optJSONObject(0)
-        }.getOrNull()
-        val announcementEnabled = announcementRow != null
-        // 公告正文里 ### 表示换行，#### 表示换行并多空一行；更长的连续 # 按两个换行处理。
-        val announcementInfo = announcementRow?.optString("content", "").orEmpty()
-            .replace(Regex("""#{3,}""")) { run ->
-                if (run.value.length == 3) "\n" else "\n\n"
-            }
-        val announcementUrls = announcementRow?.optString("url", "")?.trim().orEmpty()
-            .split(Regex("""[\s,]+"""))
-            .map { it.trim() }
-            .filter { it.isNotBlank() }
-        val announcementImageUrls = announcementRow?.let { row ->
-            val images = row.optJSONArray("images")
-            if (images != null) {
-                (0 until images.length()).mapNotNull { index ->
-                    PocketBaseBackend.fileUrl(row, images.optString(index)).takeIf(String::isNotEmpty)
-                }
-            } else {
-                PocketBaseBackend.fileUrl(row, row.optString("images", ""))
-                    .takeIf(String::isNotEmpty)
-                    ?.let(::listOf)
-                    .orEmpty()
-            }
-        }.orEmpty()
-        if (releaseRow == null && announcementRow == null) return null
-        return RemoteUpdate(
-            code,
-            name,
-            changelog,
-            url,
-            forceUpdate,
-            announcementEnabled,
-            announcementInfo,
-            announcementImageUrls,
-            announcementUrls,
-        )
-    }
-
-    private fun showPendingAnnouncement() {
-        val hasContent = !pendingAnnouncementInfo.isNullOrBlank() ||
-            pendingAnnouncementUrls.isNotEmpty() ||
-            pendingAnnouncementImageUrls.isNotEmpty()
-        if (!hasContent) return
-        val info = pendingAnnouncementInfo.orEmpty()
-        val extraUrls = pendingAnnouncementUrls
-        if (updateOverlay != null || announcementOverlay != null || announcementDialogCapturePending) return
-        announcementDialogCapturePending = true
-        captureUpdateBackdrop { pageSnapshot ->
-            announcementDialogCapturePending = false
-            if (isFinishing || isDestroyed || updateOverlay != null || announcementOverlay != null) {
-                pageSnapshot?.takeUnless(Bitmap::isRecycled)?.recycle()
-                return@captureUpdateBackdrop
-            }
-            lateinit var dialog: LiquidAnnouncementDialogView
-            dialog = LiquidAnnouncementDialogView(
-                context = this,
-                pageSnapshot = pageSnapshot,
-                announcement = info,
-                imageUrls = pendingAnnouncementImageUrls,
-                preloadedImages = pendingAnnouncementImages.takeIf { pendingAnnouncementImageUrls.isNotEmpty() } ?: emptyList(),
-                extraUrls = extraUrls,
-                onCancel = { hideAnnouncementDialog() },
-                onConfirm = {
-                    val signature = buildString {
-                        append(info.trim())
-                        if (extraUrls.isNotEmpty()) {
-                            append("|")
-                            append(extraUrls.joinToString(","))
-                        }
-                    }
-                    getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
-                        .putString(KEY_CONFIRMED_ANNOUNCEMENT, signature)
-                        .apply()
-                    pendingAnnouncementInfo = null
-                    pendingAnnouncementUrls = emptyList()
-                    pendingAnnouncementImageUrls = emptyList()
-                    pendingAnnouncementImages = emptyList()
-                    hideAnnouncementDialog()
-                },
-                onOpenUrl = ::openAnnouncementUrl
-            )
-            pageHost.addView(dialog, matchParentParams())
-            announcementOverlay = dialog
-            dialog.alpha = 0f
-            dialog.animate().alpha(1f).setDuration(180).start()
-        }
-    }
-
-    private fun openAnnouncementUrl(url: String) {
-        val trimmed = url.trim()
-        if (trimmed.isBlank()) return
-        val normalized = if (
-            !trimmed.contains("://") &&
-            !trimmed.startsWith("mailto:", ignoreCase = true) &&
-            !trimmed.startsWith("tel:", ignoreCase = true)
-        ) {
-            "http://$trimmed"
-        } else {
-            trimmed
-        }
-        runCatching {
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(normalized)))
-        }.onFailure {
-            showLiquidToast("无法打开公告链接", LiquidToastVisual.ERROR)
-        }
-    }
-
-    private fun hideAnnouncementDialog() {
-        val overlay = announcementOverlay ?: return
-        overlay.animate().alpha(0f).setDuration(140).withEndAction {
-            pageHost.removeView(overlay)
-            overlay.releaseSnapshot()
-            if (announcementOverlay === overlay) announcementOverlay = null
-        }.start()
-    }
-
-    private fun downloadLatestApk(
-        apkUrl: String,
-        remoteVersion: Int,
-        remoteVersionName: String = "",
-        notifyStarted: Boolean = false
-    ) {
-        try {
-            val fileName = updateApkFileName(remoteVersion, remoteVersionName)
-            val existing = findDownloadedUpdateApk(remoteVersion, fileName)
-            if (existing != null && installDownloadedApk(existing)) {
-                return
-            }
-            val destination = File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-                fileName
-            )
-            if (destination.exists() && !isExpectedUpdateApk(destination, remoteVersion)) {
-                destination.delete()
-            }
-            val request = DownloadManager.Request(Uri.parse(apkUrl)).apply {
-                setTitle("WeSDAU课程表更新")
-                setDescription("正在下载最新安装包")
-                setMimeType("application/vnd.android.package-archive")
-                setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
-                setAllowedOverMetered(true)
-                setAllowedOverRoaming(true)
-            }
-            registerUpdateDownloadReceiver()
-            updateDownloadId = (getSystemService(DOWNLOAD_SERVICE) as DownloadManager).enqueue(request)
-            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
-                .putInt(KEY_UPDATE_STARTED_CODE, remoteVersion).apply()
-            if (notifyStarted) {
-                Toast.makeText(this, "检测到新版本，请在右上角“检查更新”处安装", Toast.LENGTH_LONG).show()
-            }
-        } catch (error: Exception) {
-            // 下次启动时继续检查并重试。
-        }
-    }
-
-    private fun updateApkFileName(remoteVersion: Int, remoteVersionName: String): String {
-        val versionLabel = remoteVersionName.trim()
-            .removePrefix("V")
-            .removePrefix("v")
-            .replace(Regex("[^A-Za-z0-9._-]"), "_")
-            .ifBlank { remoteVersion.toString() }
-        return "WeSDAU课程表_V$versionLabel.apk"
-    }
-
-    private fun findDownloadedUpdateApk(remoteVersion: Int, expectedFileName: String): File? {
-        val downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-        return listOf(
-            File(downloads, expectedFileName),
-            File(downloads, UPDATE_FILE_NAME)
-        ).distinctBy(File::getAbsolutePath).firstOrNull { candidate ->
-            candidate.isFile && candidate.length() > 0L &&
-                isExpectedUpdateApk(candidate, remoteVersion)
-        }
-    }
-
-    @Suppress("DEPRECATION")
-    private fun isExpectedUpdateApk(file: File, remoteVersion: Int): Boolean {
-        return runCatching {
-            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                PackageManager.GET_SIGNING_CERTIFICATES
-            } else {
-                PackageManager.GET_SIGNATURES
-            }
-            val archive = packageManager.getPackageArchiveInfo(file.absolutePath, flags)
-                ?: return@runCatching false
-            if (archive.packageName != packageName) return@runCatching false
-            val archiveVersion = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                archive.longVersionCode.toInt()
-            } else {
-                archive.versionCode
-            }
-            if (archiveVersion != remoteVersion) return@runCatching false
-
-            val installed = packageManager.getPackageInfo(packageName, flags)
-            val archiveSignatures = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                archive.signingInfo?.apkContentsSigners?.map { it.toCharsString() }.orEmpty()
-            } else {
-                archive.signatures?.map { it.toCharsString() }.orEmpty()
-            }
-            val installedSignatures = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                installed.signingInfo?.apkContentsSigners?.map { it.toCharsString() }.orEmpty()
-            } else {
-                installed.signatures?.map { it.toCharsString() }.orEmpty()
-            }
-            archiveSignatures.isNotEmpty() && archiveSignatures.toSet() == installedSignatures.toSet()
-        }.getOrDefault(false)
-    }
-
-    private fun registerUpdateDownloadReceiver() {
-        if (updateDownloadReceiverRegistered) return
-        val filter = IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE)
-        ContextCompat.registerReceiver(
-            this,
-            updateDownloadReceiver,
-            filter,
-            ContextCompat.RECEIVER_EXPORTED
-        )
-        updateDownloadReceiverRegistered = true
-    }
-
-    private fun clearUpdateDownloadReceiver() {
-        if (!updateDownloadReceiverRegistered) return
-        runCatching { unregisterReceiver(updateDownloadReceiver) }
-        updateDownloadReceiverRegistered = false
-    }
-
-    private fun requestInstallPermissionIfNeeded(): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return true
-        if (packageManager.canRequestPackageInstalls()) return true
-        try {
-            startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
-            Toast.makeText(this, "请允许安装应用，返回后再次点击检查更新", Toast.LENGTH_LONG).show()
-        } catch (_: Exception) {
-            Toast.makeText(this, "请在系统设置中允许安装应用", Toast.LENGTH_LONG).show()
-        }
-        return false
-    }
-
-    private fun installDownloadedApk(file: File): Boolean {
-        return try {
-            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
-            installDownloadedApk(uri)
-        } catch (error: Exception) {
-            Toast.makeText(this, "无法打开安装包：${error.message ?: "请手动在下载目录安装"}", Toast.LENGTH_LONG).show()
-            false
-        }
-    }
-
-    private fun installDownloadedApk(uri: Uri): Boolean {
-        return try {
-            startActivity(Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, "application/vnd.android.package-archive")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-            })
-            true
-        } catch (error: Exception) {
-            Toast.makeText(this, "无法打开安装包：${error.message ?: "请手动安装"}", Toast.LENGTH_LONG).show()
-            false
-        }
-    }
-
-    private fun showUpdateDialog(update: RemoteUpdate) {
-        if (updateOverlay != null || updateDialogCapturePending) return
-        pendingApkUrl = update.url
-        forceUpdateActive = update.forceUpdate
-        val versionName = update.name.ifBlank { "V${update.code}" }
-        val changelogText = update.changelog.ifBlank { "本次更新包含体验优化与问题修复。" }
-        updateDialogCapturePending = true
-        captureUpdateBackdrop { pageSnapshot ->
-            updateDialogCapturePending = false
-            if (isFinishing || isDestroyed || updateOverlay != null) {
-                pageSnapshot?.takeUnless(Bitmap::isRecycled)?.recycle()
-                return@captureUpdateBackdrop
-            }
-            lateinit var dialog: LiquidUpdateDialogView
-            dialog = LiquidUpdateDialogView(
-                context = this,
-                pageSnapshot = pageSnapshot,
-                versionName = versionName,
-                changelog = changelogText,
-                forced = update.forceUpdate,
-                onDismiss = { hideUpdateDialog(showPendingAnnouncement = true) },
-                onUpdate = updateAction@{
-                    if (!requestInstallPermissionIfNeeded()) return@updateAction
-                    dialog.setDownloading(true)
-                    downloadLatestApk(update.url, update.code, update.name)
-                    if (!update.forceUpdate) hideUpdateDialog(showPendingAnnouncement = false)
-                }
-            )
-            pageHost.addView(dialog, matchParentParams())
-            updateDialogView = dialog
-            updateOverlay = dialog
-            dialog.alpha = 0f
-            dialog.animate().alpha(1f).setDuration(180).start()
-        }
     }
 
     private fun captureUpdateBackdrop(onCaptured: (Bitmap?) -> Unit) {
@@ -1056,18 +583,6 @@ class MainActivity : ComponentActivity() {
             overlay.releaseSnapshot()
         }
         liquidToastOverlay = null
-    }
-
-    private fun hideUpdateDialog(showPendingAnnouncement: Boolean = true) {
-        val overlay = updateOverlay ?: return
-        overlay.animate().alpha(0f).setDuration(140).withEndAction {
-            pageHost.removeView(overlay)
-            updateDialogView?.releaseSnapshot()
-            updateOverlay = null
-            updateDialogView = null
-            forceUpdateActive = false
-            if (showPendingAnnouncement) showPendingAnnouncement()
-        }.start()
     }
 
     private fun showLoginPage(animate: Boolean) {
@@ -1463,15 +978,6 @@ class MainActivity : ComponentActivity() {
             text("学期开始时间", 20f, colors.primaryText, Typeface.BOLD),
             LinearLayout.LayoutParams(0, -2, 1f)
         )
-        val status = text("", 12f, colors.accent, Typeface.NORMAL).apply {
-            visibility = View.GONE
-            setLineSpacing(dp(2).toFloat(), 1f)
-        }
-        val cloudButton = text("从云端读取", 13f, colors.accent, Typeface.BOLD).apply {
-            setPadding(dp(10), dp(8), dp(10), dp(8))
-            isClickable = true
-        }
-        header.addView(cloudButton)
         val closeButton = MaterialCardView(this).apply {
             radius = dp(19).toFloat()
             cardElevation = 0f
@@ -1541,40 +1047,12 @@ class MainActivity : ComponentActivity() {
             .toInt().coerceIn(170, 330)
         val listHeight = minOf(maxListHeight, terms.size * 46 + 4).coerceAtLeast(48)
         content.addView(scroller, LinearLayout.LayoutParams(-1, dp(listHeight)).apply { topMargin = dp(4) })
-        content.addView(status, spacedParams(dp(4)))
         content.addView(
             LiquidTintedActionButtonView(this, "保存", 52) {
                 saveTermCalendarChanges(terms, fields)
             },
             LinearLayout.LayoutParams(-1, dp(52)).apply { topMargin = dp(10) }
         )
-
-        cloudButton.setOnClickListener {
-            if (cloudButton.tag == "loading") return@setOnClickListener
-            cloudButton.tag = "loading"
-            cloudButton.text = "读取中…"
-            cloudButton.isEnabled = false
-            status.visibility = View.VISIBLE
-            status.setTextColor(colors.secondaryText)
-            status.text = "正在从云端读取…"
-            SchoolCalendarConfig.refreshAsync(this, force = true) { success ->
-                cloudButton.tag = null
-                cloudButton.text = "从云端读取"
-                cloudButton.isEnabled = true
-                if (termCalendarOverlay == null) return@refreshAsync
-                if (!success) {
-                    status.setTextColor(colors.error)
-                    status.text = "读取失败，请检查网络后重试"
-                    return@refreshAsync
-                }
-                terms.forEach { term ->
-                    val field = fields[term] ?: return@forEach
-                    field.setText(SchoolCalendarConfig.cloudTermStart(term)?.toString().orEmpty())
-                }
-                status.setTextColor(colors.accent)
-                status.text = "已从云端导入"
-            }
-        }
 
         card.addView(content, FrameLayout.LayoutParams(-1, -2))
         val cardWidth = minOf(resources.displayMetrics.widthPixels - dp(48), dp(460)).coerceAtLeast(dp(260))
@@ -1583,16 +1061,6 @@ class MainActivity : ComponentActivity() {
         termCalendarOverlay = overlay
         overlay.alpha = 0f
         overlay.animate().alpha(1f).setDuration(160).start()
-        // First launch can open this before the background sync finished. Fill the
-        // still-empty rows from the cache/cloud without touching what the user typed.
-        SchoolCalendarConfig.refreshAsync(this) { success ->
-            if (!success || termCalendarOverlay == null) return@refreshAsync
-            terms.forEach { term ->
-                val edit = fields[term] ?: return@forEach
-                if (edit.isFocused || edit.text?.isNotEmpty() == true) return@forEach
-                SchoolCalendarConfig.cloudTermStart(term)?.let { edit.setText(it.toString()) }
-            }
-        }
     }
 
     private fun hideTermCalendarDialog() {
@@ -1619,9 +1087,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun initialTermCalendarText(term: String): String =
-        (SchoolCalendarConfig.localTermStart(term) ?: SchoolCalendarConfig.cloudTermStart(term))
-            ?.toString()
-            .orEmpty()
+        SchoolCalendarConfig.termStart(term)?.toString().orEmpty()
 
     private fun termCalendarFieldBackground(colors: CampusAndroidColors): Drawable =
         GradientDrawable().apply {
@@ -1649,8 +1115,7 @@ class MainActivity : ComponentActivity() {
                 field.requestFocus()
                 return
             }
-            // An untouched row keeps following the cloud copy.
-            changes[term] = if (date == SchoolCalendarConfig.cloudTermStart(term)) null else date
+            changes[term] = date
         }
         SchoolCalendarConfig.saveLocalTerms(this, changes)
         hideTermCalendarDialog()
@@ -1846,12 +1311,9 @@ class MainActivity : ComponentActivity() {
                         .putString(KEY_TERM, selectedSemester)
                         .putString(KEY_SCORE_TERM, selectedSemester)
                         .putString(KEY_STUDENT_NAME, profile?.name.orEmpty())
-                        .putString(KEY_STUDENT_COLLEGE, profile?.college.orEmpty())
-                        .putString(KEY_STUDENT_CLASS, profile?.className.orEmpty())
                         .remove(KEY_SCORES)
                         .remove(KEY_EXAMS)
                         .apply()
-                    PocketBaseTelemetry.syncUserProfile(this@MainActivity)
                     savePasswordCache(id, pwd)
                     saveStudentNameCache(id, profile?.name.orEmpty())
                     // 同一账号/学期重新登录时保留本地备注；仅读取账号自己的缓存，避免串号。
@@ -1868,7 +1330,6 @@ class MainActivity : ComponentActivity() {
                     showSchedulePage()
                 }
             } catch (error: Exception) {
-                PocketBaseTelemetry.reportError(this@MainActivity, "login_courses", error)
                 runOnUiThread {
                     if (
                         requestGeneration != academicSessionGeneration ||
@@ -2572,7 +2033,6 @@ class MainActivity : ComponentActivity() {
                     if (changed) refreshVisibleExams()
                 }
             } catch (error: Exception) {
-                PocketBaseTelemetry.reportError(this@MainActivity, "exams", error)
                 runOnUiThread {
                     if (
                         sessionGeneration != academicSessionGeneration ||
@@ -2760,7 +2220,6 @@ class MainActivity : ComponentActivity() {
                     if (selectedScoreTerm() != term) refreshScores()
                 }
             } catch (error: Exception) {
-                PocketBaseTelemetry.reportError(this@MainActivity, "scores", error)
                 runOnUiThread {
                     if (
                         sessionGeneration != academicSessionGeneration ||
@@ -3391,7 +2850,6 @@ class MainActivity : ComponentActivity() {
                     refreshVisibleEmptyRooms()
                 }
             } catch (error: Exception) {
-                PocketBaseTelemetry.reportError(this@MainActivity, "empty_room", error)
                 runOnUiThread {
                     if (generation != emptyRoomRequestGeneration) return@runOnUiThread
                     emptyRoomsLoading = false
@@ -4977,7 +4435,6 @@ class MainActivity : ComponentActivity() {
                     showLiquidToast("课表已更新", LiquidToastVisual.SUCCESS, 2_000L)
                 }
             } catch (error: Exception) {
-                PocketBaseTelemetry.reportError(this@MainActivity, "refresh_courses", error)
                 runOnUiThread {
                     if (
                         requestGeneration != scheduleRefreshGeneration ||
@@ -5027,28 +4484,6 @@ class MainActivity : ComponentActivity() {
             lateinit var menu: LiquidActionMenuView
             val customBackgroundAvailable = hasCustomBackground()
             val actions = buildList {
-                add(
-                    LiquidMenuAction(
-                        title = "检查更新",
-                        iconRes = R.drawable.ic_update_lightning,
-                        isUpdateAction = true,
-                        dividerAfter = true,
-                        onClick = {
-                            menu.setUpdateStatus("正在检查更新…", true)
-                            networkExecutor.execute {
-                                val update = runCatching { readRemoteUpdate() }.getOrNull()
-                                runOnUiThread {
-                                    when {
-                                        update == null -> menu.setUpdateStatus("检查失败，请稍后重试", false)
-                                        update.code <= currentVersionCode ->
-                                            menu.setUpdateStatus("已是最新版本 $appDisplayVersion", false)
-                                        else -> hideActionMenu { showUpdateDialog(update) }
-                                    }
-                                }
-                            }
-                        }
-                    )
-                )
                 if (!viewingPublicSchedule) {
                     add(
                         LiquidMenuAction(
@@ -5241,7 +4676,6 @@ class MainActivity : ComponentActivity() {
                     trainingPlanCache = it
                     page.showResult(it)
                 }.onFailure {
-                    PocketBaseTelemetry.reportError(this@MainActivity, "training_plan", it)
                     page.showError(it.message?.take(180) ?: "培养方案查询失败，请稍后重试")
                 }
             }
@@ -8521,7 +7955,6 @@ class MainActivity : ComponentActivity() {
             cancelCourseDragDeletion()
             return
         }
-        if (forceUpdateActive) return
         if (backgroundEditorOverlay != null) {
             if (backgroundEditorOverlay?.isApplyingBackground() == true) return
             hideBackgroundEditor(
@@ -8588,14 +8021,6 @@ class MainActivity : ComponentActivity() {
         }
         if (actionMenuOverlay != null) {
             hideActionMenu()
-            return
-        }
-        if (announcementOverlay != null) {
-            hideAnnouncementDialog()
-            return
-        }
-        if (updateOverlay != null) {
-            hideUpdateDialog()
             return
         }
         if (onLoginPage && loginMode == LoginMode.PUBLIC) {
@@ -11158,7 +10583,6 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
-        PocketBaseTelemetry.onBackground()
         dormPageResumed = false
         stopDormHistoryPolling()
         dormRechargeVerificationRunnable?.let(window.decorView::removeCallbacks)
@@ -11168,7 +10592,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        PocketBaseTelemetry.onForeground(this)
         dormPageResumed = true
         scheduleDormHistoryPoll()
         refreshScheduleCalendar()
@@ -11248,10 +10671,6 @@ class MainActivity : ComponentActivity() {
         scheduleGrid?.releaseTransientCaches()
         publicScheduleIndexCache.clear()
         clearLiquidToastImmediately()
-        updateDialogView?.releaseSnapshot()
-        updateDialogView = null
-        announcementOverlay?.releaseSnapshot()
-        announcementOverlay = null
         scoreDetailOverlay?.releaseSnapshot()
         scoreDetailOverlay = null
         trainingPlanRequestGeneration++
@@ -11283,10 +10702,8 @@ class MainActivity : ComponentActivity() {
         backgroundEditorOverlay = null
         backgroundEditorPendingSource?.delete()
         backgroundEditorPendingSource = null
-        clearUpdateDownloadReceiver()
         networkExecutor.shutdownNow()
         publicSyncExecutor.shutdownNow()
-        updateExecutor.shutdownNow()
         backgroundExecutor.shutdownNow()
         super.onDestroy()
     }
@@ -11313,8 +10730,6 @@ class MainActivity : ComponentActivity() {
         private const val KEY_PASSWORD = "password"
         private const val KEY_PASSWORD_PREFIX = "password_cache"
         private const val KEY_STUDENT_NAME = "student_name"
-        private const val KEY_STUDENT_COLLEGE = "student_college"
-        private const val KEY_STUDENT_CLASS = "student_class"
         private const val KEY_STUDENT_NAME_PREFIX = "student_name_cache"
         private const val KEY_TERM = "term"
         private const val KEY_SCORE_TERM = "score_term"
@@ -11335,8 +10750,6 @@ class MainActivity : ComponentActivity() {
         private const val KEY_COLOR_MAP = "course_color_map"
         private const val KEY_DARK_COLOR_MAP = "dark_course_color_map"
         private const val KEY_PUSH_ENABLED = "push_enabled"
-        private const val KEY_UPDATE_STARTED_CODE = "update_started_code"
-        private const val KEY_CONFIRMED_ANNOUNCEMENT = "confirmed_announcement"
         private const val KEY_CUSTOM_BACKGROUND = "custom_background"
         private const val KEY_CUSTOM_BACKGROUND_CLARITY = "custom_background_clarity"
         private const val KEY_CUSTOM_BACKGROUND_CROP_LEFT = "custom_background_crop_left"
@@ -11347,9 +10760,6 @@ class MainActivity : ComponentActivity() {
         private const val CUSTOM_BACKGROUND_SOURCE_FILE_NAME = "custom_schedule_background_source"
         private const val MAX_CUSTOM_BACKGROUND_BYTES = 30L * 1024L * 1024L
         private const val MAX_CUSTOM_BACKGROUND_DIMENSION = 2048
-        private const val VERSION_URL = "https://raw.giteeusercontent.com/sleexy/onlinedata/raw/master/WeSDAU_Class_Schedule_version.json"
-        private const val APK_URL = "https://gitee.com/sleexy/onlinedata/raw/master/ClassSchedule-modern.apk"
-        private const val UPDATE_FILE_NAME = "WeSDAU课程表最新版本.apk"
         private const val SAME_WEEK_COURSE_COLOR_WEIGHT = 1.0
         private const val NEARBY_COURSE_COLOR_WEIGHT = 3.0
         private const val CURRENT_WEEK_COURSE_COLOR_WEIGHT = 6.0

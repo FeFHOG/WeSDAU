@@ -79,7 +79,6 @@ private const val LIQUID_MENU_COLLAPSE_DURATION_MS = 165L
 internal data class LiquidMenuAction(
     val title: String,
     val iconRes: Int,
-    val isUpdateAction: Boolean = false,
     val isPushAction: Boolean = false,
     val isBackAction: Boolean = false,
     val hasSubmenu: Boolean = false,
@@ -156,8 +155,6 @@ internal class LiquidActionMenuView(
     private var rootActions = actions
     private val secondaryBackgroundActions = backgroundActions
     private val secondaryShareActions = shareActions
-    private var updateStatus by mutableStateOf("")
-    private var checkingUpdate by mutableStateOf(false)
     private var menuActions by mutableStateOf(actions)
     private var expanded by mutableStateOf(false)
     private var collapsePending = false
@@ -173,8 +170,6 @@ internal class LiquidActionMenuView(
                     menuY = menuY,
                     actions = menuActions,
                     hasCustomBackground = hasCustomBackground,
-                    updateStatus = updateStatus,
-                    checkingUpdate = checkingUpdate,
                     expanded = expanded,
                     onDismiss = onDismiss
                 )
@@ -189,11 +184,6 @@ internal class LiquidActionMenuView(
         collapsePending = true
         expanded = false
         postDelayed({ afterCollapse() }, LIQUID_MENU_COLLAPSE_DURATION_MS)
-    }
-
-    fun setUpdateStatus(message: String, checking: Boolean) {
-        updateStatus = message
-        checkingUpdate = checking
     }
 
     fun setPushState(enabled: Boolean) {
@@ -243,8 +233,6 @@ private fun LiquidActionMenu(
     menuY: Int,
     actions: List<LiquidMenuAction>,
     hasCustomBackground: Boolean,
-    updateStatus: String,
-    checkingUpdate: Boolean,
     expanded: Boolean,
     onDismiss: () -> Unit
 ) {
@@ -339,16 +327,13 @@ private fun LiquidActionMenu(
                     }
                 )
                 .clip(panelShape)
-                .pointerInput(actions, checkingUpdate) {
+                .pointerInput(actions) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         fun actionIndexAt(y: Float): Int? = actionBounds.entries
                             .firstOrNull { (_, bounds) -> y >= bounds.first && y <= bounds.second }
                             ?.key
-                            ?.takeUnless {
-                                !actions[it].enabled ||
-                                    (actions[it].isUpdateAction && checkingUpdate)
-                            }
+                            ?.takeUnless { !actions[it].enabled }
 
                         slidingIndex = actionIndexAt(down.position.y)
                         while (true) {
@@ -368,12 +353,7 @@ private fun LiquidActionMenu(
                 .padding(6.dp)
         ) {
             actions.forEachIndexed { index, action ->
-                val isUpdateAction = action.isUpdateAction
-                val rowHeight = when {
-                    action.isBackAction -> 40.dp
-                    isUpdateAction && updateStatus.isNotBlank() -> 54.dp
-                    else -> 44.dp
-                }
+                val rowHeight = if (action.isBackAction) 40.dp else 44.dp
                 val itemProgress by animateFloatAsState(
                     targetValue = if (expanded) 1f else 0f,
                     animationSpec = tween(
@@ -423,11 +403,7 @@ private fun LiquidActionMenu(
                             shape = itemShape
                         )
                         .background(
-                            color = if (isUpdateAction && checkingUpdate) {
-                                Color.White.copy(alpha = 0.18f)
-                            } else {
-                                Color.Transparent
-                            },
+                            color = Color.Transparent,
                             shape = itemShape
                         )
                         .border(
@@ -475,13 +451,6 @@ private fun LiquidActionMenu(
                                 if (action.isBackAction) FontWeight.SemiBold else FontWeight.Medium
                             )
                         )
-                        if (isUpdateAction && updateStatus.isNotBlank()) {
-                            BasicText(
-                                updateStatus,
-                                modifier = Modifier.padding(top = 2.dp),
-                                style = TextStyle(contentColor.copy(alpha = 0.64f), 10.sp)
-                            )
-                        }
                     }
                     if (action.hasSubmenu) {
                         Image(
